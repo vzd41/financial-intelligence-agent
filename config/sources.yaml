@@ -1,0 +1,12 @@
+search:
+  providers: [tavily, brave]
+  source_groups:
+    news: [Reuters, Bloomberg, Financial Times, CNBC, MarketWatch]
+    official: [issuer_ir, regulator_filings, exchange_notices]
+    analyst: [licensed_research, named_analysts]
+    specialist: [sector_publications, blogs, newsletters]
+    social: [reddit, x, stocktwits]
+finance:
+  providers: [finnhub, financial_modeling_prep, polygon]
+social:
+  note: Use only currently permitted APIs and endpoints.

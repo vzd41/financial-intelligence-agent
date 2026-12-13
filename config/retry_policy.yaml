@@ -1,0 +1,11 @@
+retry:
+  max_attempts: 4
+  backoff: exponential_with_jitter
+  respect_retry_after: true
+  retry_status_codes: [408, 429, 500, 502, 503, 504]
+  do_not_retry_status_codes: [400, 401, 403, 404]
+quota:
+  enforce_shared_provider_level_rate_limiter: true
+  initial_example_budget:
+    requests_per_minute: 5
+    requests_per_day: 20
