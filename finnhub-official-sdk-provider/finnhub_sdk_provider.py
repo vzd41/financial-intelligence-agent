@@ -33,7 +33,7 @@ class FinnhubConfig:
         "quote",
         "company_basic_financials",
         "company_news",
-        "market_news",
+        "general_news",
         "earnings_calendar",
         "recommendation_trends",
         # "news_sentiment"  # Free csomagban nem feltételezzük az elérhetőségét
@@ -172,9 +172,9 @@ class FinnhubSDKProvider:
                            to=end.isoformat(),ttl=900)
         return r if isinstance(r,list) else []
 
-    async def market_news(self,category="general"):
+    async def general_news(self,category="general"):
         if category not in {"general","forex","crypto","merger"}: raise ValueError("invalid category")
-        r=await self._call("market_news",category,ttl=600)
+        r=await self._call("general_news",category,ttl=600)
         return r if isinstance(r,list) else []
 
     async def earnings_calendar(self,start=None,end=None,symbol=None):
