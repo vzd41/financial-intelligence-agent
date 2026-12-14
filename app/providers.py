@@ -188,7 +188,6 @@ class YahooFinanceProvider:
         )
 
 
-
 class FinnhubFinanceProvider:
     """Finnhub-adapter a közös FinanceProvider interfészhez."""
 
@@ -481,4 +480,197 @@ class FinnhubFinanceProvider:
             ),
 
             warnings=warnings,
+        )
+
+
+
+class CombinedFinanceProvider:
+    """Finnhub-first finance provider Yahoo Finance fallbackkal."""
+
+    MARKET_FIELDS = (
+        "price",
+        "market_cap",
+        "average_daily_volume",
+        "traded_value",
+        "pe_ratio",
+        "pb_ratio",
+        "eps",
+        "roe",
+        "dividend_yield",
+        "aum",
+        "ter",
+        "tracking_error",
+        "bond_yield",
+        "coupon",
+        "maturity_date",
+        "duration",
+        "credit_rating",
+    )
+
+    def __init__(self, finnhub=None, yahoo=None):
+        self.finnhub = finnhub or FinnhubFinanceProvider()
+        self.yahoo = yahoo or YahooFinanceProvider()
+
+    async def resolve(
+        self,
+        request: SecurityInput,
+    ) -> InstrumentProfile:
+        try:
+            primary = await self.finnhub.resolve(request)
+        except Exception as exc:
+            primary = None
+            finnhub_error = str(exc)
+        else:
+            finnhub_error = None
+
+        # Finnhub hiba vagy NOT_FOUND esetén Yahoo fallback.
+        if (
+            primary is None
+            or primary.identity_status == IdentityStatus.NOT_FOUND
+        ):
+            try:
+                fallback = await self.yahoo.resolve(request)
+            except Exception as exc:
+                if primary is not None:
+                    return primary.model_copy(update={
+                        "ambiguity_notes": primary.ambiguity_notes + [
+                            f"Yahoo fallback hiba: {exc}"
+                        ]
+                    })
+                raise RuntimeError(
+                    f"Finnhub hiba: {finnhub_error}; "
+                    f"Yahoo fallback hiba: {exc}"
+                ) from exc
+
+            if fallback.identity_status == IdentityStatus.CONFIRMED:
+                if finnhub_error:
+                    fallback.ambiguity_notes.append(
+                        f"Finnhub resolve hiba, Yahoo fallback használva: "
+                        f"{finnhub_error}"
+                    )
+                return fallback
+
+            if primary is not None:
+                return primary
+
+            return fallback
+
+        # A Finnhub ambiguity-t nem írjuk felül Yahoo találattal.
+        if primary.identity_status == IdentityStatus.AMBIGUOUS:
+            return primary
+
+        # Megerősített Finnhub profil kiegészítése Yahoo adatokkal,
+        # kizárólag akkor, ha a ticker pontosan megegyezik.
+        try:
+            secondary = await self.yahoo.resolve(request)
+        except Exception:
+            return primary
+
+        if (
+            secondary.identity_status != IdentityStatus.CONFIRMED
+            or not primary.ticker
+            or primary.ticker.upper() != (secondary.ticker or "").upper()
+        ):
+            return primary
+
+        updates = {}
+
+        for field in (
+            "canonical_name",
+            "isin",
+            "issuer",
+            "exchange",
+            "currency",
+            "domicile",
+            "sector",
+            "industry",
+        ):
+            if getattr(primary, field) is None:
+                value = getattr(secondary, field)
+                if value is not None:
+                    updates[field] = value
+
+        updates["identifiers"] = {
+            **secondary.identifiers,
+            **primary.identifiers,
+        }
+        updates["attributes"] = {
+            **secondary.attributes,
+            **primary.attributes,
+        }
+
+        return primary.model_copy(update=updates)
+
+    async def market_data(
+        self,
+        instrument: InstrumentProfile,
+    ) -> MarketData:
+        results = await asyncio.gather(
+            self.finnhub.market_data(instrument),
+            self.yahoo.market_data(instrument),
+            return_exceptions=True,
+        )
+
+        finnhub_data, yahoo_data = results
+
+        warnings = []
+
+        if isinstance(finnhub_data, Exception):
+            warnings.append(
+                f"Finnhub market_data hiba: {finnhub_data}"
+            )
+            finnhub_data = None
+
+        if isinstance(yahoo_data, Exception):
+            warnings.append(
+                f"Yahoo market_data hiba: {yahoo_data}"
+            )
+            yahoo_data = None
+
+        if finnhub_data is None and yahoo_data is None:
+            return MarketData(
+                instrument_id=instrument.ticker or instrument.input_identifier,
+                warnings=warnings or [
+                    "Egyik finance provider sem adott piaci adatot."
+                ],
+            )
+
+        if finnhub_data is not None:
+            warnings.extend(finnhub_data.warnings)
+
+        if yahoo_data is not None:
+            warnings.extend(yahoo_data.warnings)
+
+        updates = {}
+
+        for field in self.MARKET_FIELDS:
+            primary_point = (
+                getattr(finnhub_data, field, None)
+                if finnhub_data is not None else None
+            )
+            secondary_point = (
+                getattr(yahoo_data, field, None)
+                if yahoo_data is not None else None
+            )
+
+            # A Finnhub az elsődleges. Ha nincs értéke,
+            # a teljes Yahoo DataPoint kerül át.
+            if (
+                primary_point is not None
+                and primary_point.value is not None
+            ):
+                updates[field] = primary_point
+            elif (
+                secondary_point is not None
+                and secondary_point.value is not None
+            ):
+                updates[field] = secondary_point
+            else:
+                updates[field] = None
+
+        updates["warnings"] = list(dict.fromkeys(warnings))
+
+        return MarketData(
+            instrument_id=instrument.ticker or instrument.input_identifier,
+            **updates,
         )

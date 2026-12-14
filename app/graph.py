@@ -5,16 +5,18 @@ from langgraph.graph import StateGraph, END
 from langchain_openai import ChatOpenAI
 from app.config import settings
 from app.schemas import *
+
 from app.providers import (
-    YahooFinanceProvider,
-    DemoFinanceProvider,
+    CombinedFinanceProvider,
     DemoSearchProvider,
-    DemoSocialProvider
+    DemoSocialProvider,
 )
+
+
 from app.report import build_markdown
 
 #finance, search, social = DemoFinanceProvider(), DemoSearchProvider(), DemoSocialProvider()
-finance, search, social = YahooFinanceProvider(), DemoSearchProvider(), DemoSocialProvider()
+finance, search, social = CombinedFinanceProvider(), DemoSearchProvider(), DemoSocialProvider()
 
 llm = ChatOpenAI(model=settings.openai_model, api_key=settings.openai_api_key, temperature=0)
 
