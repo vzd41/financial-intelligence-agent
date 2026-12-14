@@ -3,9 +3,11 @@ from datetime import datetime, timezone
 from app.config import settings
 
 import yfinance as yf
+
 from app.provider_adapters.finance_adapters.finnhub_sdk_provider import (
     FinnhubConfig,
     FinnhubSDKProvider,
+    FinnhubPlanAccessError,
 )
 
 from typing import Protocol
@@ -311,9 +313,20 @@ class FinnhubFinanceProvider:
                     "A Finnhub találat nem tartalmazott tickert."
                 ],
             )
+        
+        """
+        profile_unavailable = False
 
-        profile = await self.sdk.company_profile(symbol=symbol)
+        try:
+            profile = await self.sdk.company_profile(symbol=symbol)
+            profile = profile or {}
+        except FinnhubPlanAccessError:
+            profile = {}
+            profile_unavailable = True
+        """
+        profile = await self.sdk.company_profile2(symbol)
         profile = profile or {}
+
 
         canonical_name = (
             profile.get("name")
@@ -346,6 +359,7 @@ class FinnhubFinanceProvider:
                 "finnhub_type": candidate.get("type"),
                 "finnhub_country": profile.get("country"),
                 "finnhub_weburl": profile.get("weburl"),
+                #"company_profile_unavailable": profile_unavailable,
             },
         )
 

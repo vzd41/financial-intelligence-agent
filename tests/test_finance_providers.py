@@ -92,8 +92,9 @@ async def test_resolve_ambiguous_candidates(provider, sdk):
         },
     ]
 
+
     result = await provider.resolve(
-        SecurityInput(identifier="ABC")
+        SecurityInput(identifier="Company")
     )
 
     assert result.identity_status == IdentityStatus.AMBIGUOUS

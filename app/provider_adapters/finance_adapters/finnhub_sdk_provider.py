@@ -132,7 +132,7 @@ class FinnhubSDKProvider:
 
                 if status == 403:
                     raise FinnhubPlanAccessError(
-                        f"Finnhub endpoint '{method}' is not "
+                        f"Finnhub endpoint '{name}' is not "
                         "available under the current subscription."
                     ) from exc
                 
