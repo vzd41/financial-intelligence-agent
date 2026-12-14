@@ -40,7 +40,7 @@ async def test_resolve_exact_ticker_match(provider, sdk):
         }
     ]
 
-    sdk.company_profile.return_value = {
+    sdk.company_profile2.return_value = {
         "ticker": "AAPL",
         "name": "Apple Inc.",
         "exchange": "NASDAQ",
@@ -112,7 +112,7 @@ async def test_resolve_unique_search_candidate(provider, sdk):
         }
     ]
 
-    sdk.company_profile.return_value = {
+    sdk.company_profile2.return_value = {
         "ticker": "MSFT",
         "name": "Microsoft Corporation",
         "currency": "USD",
