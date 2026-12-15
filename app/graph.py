@@ -6,8 +6,15 @@ from langchain_openai import ChatOpenAI
 from app.config import settings
 from app.schemas import *
 
+
+from app.provider_adapters.finance_adapters.finnhub_finance_provider import (
+    FinnhubFinanceProvider,
+)
+from app.provider_adapters.finance_adapters.yahoo_finance_provider import (
+    YahooFinanceProvider,
+)
 from app.providers import (
-    CombinedFinanceProvider,
+    PriorityFinanceProvider,
     DemoSearchProvider,
     DemoSocialProvider,
 )
@@ -16,7 +23,9 @@ from app.providers import (
 from app.report import build_markdown
 
 #finance, search, social = DemoFinanceProvider(), DemoSearchProvider(), DemoSocialProvider()
-finance, search, social = CombinedFinanceProvider(), DemoSearchProvider(), DemoSocialProvider()
+finnhub = FinnhubFinanceProvider()
+yahoo = YahooFinanceProvider()
+finance, search, social = PriorityFinanceProvider([yahoo, finnhub]), DemoSearchProvider(), DemoSocialProvider()
 
 llm = ChatOpenAI(model=settings.openai_model, api_key=settings.openai_api_key, temperature=0)
 

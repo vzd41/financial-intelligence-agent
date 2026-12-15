@@ -5,7 +5,7 @@ import pytest
 
 from app.providers import FinnhubFinanceProvider
 from app.schemas import IdentityStatus, SecurityInput
-from app.provider_adapters.finance_adapters.finnhub_sdk_provider import (
+from app.provider_adapters.provider_sdk.finnhub_sdk import (
     FinnhubAuthenticationError,
     FinnhubPlanAccessError,
     FinnhubRateLimitError,

@@ -56,7 +56,7 @@ class SlidingWindowLimiter:
                     self.calls.append(now); return
                 await asyncio.sleep(max(.05, 60-(now-self.calls[0])+.05))
 
-class FinnhubSDKProvider:
+class FinnhubSDK:
     """Finnhub official SDK adapter. SDK calls run in worker threads."""
     def __init__(self, config=None, client=None):
         self.config = config or FinnhubConfig.from_env()
