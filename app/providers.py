@@ -674,3 +674,199 @@ class CombinedFinanceProvider:
             instrument_id=instrument.ticker or instrument.input_identifier,
             **updates,
         )
+
+
+class PriorityFinanceProvider:
+    """
+    Általános, prioritásalapú FinanceProvider kompozit.
+
+    A providers listában megadott sorrend határozza meg
+    az adatforrások prioritását.
+    """
+
+    DATAPOINT_FIELDS = (
+        "price",
+        "market_cap",
+        "average_daily_volume",
+        "traded_value",
+        "pe_ratio",
+        "pb_ratio",
+        "eps",
+        "roe",
+        "dividend_yield",
+        "aum",
+        "ter",
+        "tracking_error",
+        "bond_yield",
+        "coupon",
+        "duration",
+    )
+
+    PROFILE_FIELDS = (
+        "canonical_name",
+        "isin",
+        "issuer",
+        "exchange",
+        "currency",
+        "domicile",
+        "sector",
+        "industry",
+    )
+
+    def __init__(self, providers: list[FinanceProvider]):
+        if not providers:
+            raise ValueError(
+                "Legalább egy FinanceProvider megadása kötelező."
+            )
+
+        self.providers = list(providers)
+
+    @staticmethod
+    def _provider_name(provider):
+        return provider.__class__.__name__
+
+    async def resolve(
+        self,
+        request: SecurityInput,
+    ) -> InstrumentProfile:
+        errors = []
+        primary = None
+
+        for provider in self.providers:
+            try:
+                result = await provider.resolve(request)
+            except Exception as exc:
+                errors.append(
+                    f"{self._provider_name(provider)} resolve hiba: {exc}"
+                )
+                continue
+
+            if result.identity_status == IdentityStatus.AMBIGUOUS:
+                if primary is None:
+                    result.ambiguity_notes.extend(errors)
+                    return result
+
+                break
+
+            if result.identity_status == IdentityStatus.NOT_FOUND:
+                continue
+
+            if result.identity_status != IdentityStatus.CONFIRMED:
+                continue
+
+            if primary is None:
+                primary = result
+                continue
+
+            # A további profiladatokat csak azonos ticker esetén
+            # vesszük át.
+            if (
+                not primary.ticker
+                or not result.ticker
+                or primary.ticker.upper() != result.ticker.upper()
+            ):
+                continue
+
+            updates = {}
+
+            for field in self.PROFILE_FIELDS:
+                if getattr(primary, field) is None:
+                    value = getattr(result, field)
+                    if value is not None:
+                        updates[field] = value
+
+            updates["identifiers"] = {
+                **result.identifiers,
+                **primary.identifiers,
+            }
+
+            updates["attributes"] = {
+                **result.attributes,
+                **primary.attributes,
+            }
+
+            primary = primary.model_copy(update=updates)
+
+        if primary is not None:
+            primary.ambiguity_notes.extend(errors)
+            return primary
+
+        return InstrumentProfile(
+            identity_status=IdentityStatus.NOT_FOUND,
+            input_identifier=request.identifier,
+            asset_type=AssetType.UNKNOWN,
+            identity_confidence=0,
+            ambiguity_notes=errors or [
+                "Egyik FinanceProvider sem talált megfelelő instrumentumot."
+            ],
+        )
+
+    async def market_data(
+        self,
+        instrument: InstrumentProfile,
+    ) -> MarketData:
+        results = await asyncio.gather(
+            *[
+                provider.market_data(instrument)
+                for provider in self.providers
+            ],
+            return_exceptions=True,
+        )
+
+        warnings = []
+        successful_results = []
+
+        for provider, result in zip(self.providers, results):
+            provider_name = self._provider_name(provider)
+
+            if isinstance(result, Exception):
+                warnings.append(
+                    f"{provider_name} market_data hiba: {result}"
+                )
+                continue
+
+            successful_results.append(result)
+            warnings.extend(result.warnings)
+
+        # A lista sorrendje megegyezik a provider prioritási
+        # sorrendjével.
+        updates = {}
+
+        for field in self.DATAPOINT_FIELDS:
+            updates[field] = None
+
+            for data in successful_results:
+                point = getattr(data, field)
+
+                if point is not None and point.value is not None:
+                    updates[field] = point
+                    break
+
+        # Egyszerű string mezők kezelése.
+        for field in ("maturity_date", "credit_rating"):
+            updates[field] = None
+
+            for data in successful_results:
+                value = getattr(data, field)
+
+                if value is not None:
+                    updates[field] = value
+                    break
+
+        # Egyedi metrikák összefésülése.
+        # Az első provider értéke élvez prioritást.
+        other_metrics = {}
+
+        for data in reversed(successful_results):
+            other_metrics.update(data.other_metrics)
+
+        updates["other_metrics"] = other_metrics
+        updates["warnings"] = list(dict.fromkeys(warnings))
+
+        return MarketData(
+            instrument_id=(
+                instrument.ticker
+                or instrument.input_identifier
+            ),
+            **updates,
+        )
