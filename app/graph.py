@@ -19,6 +19,10 @@ from app.provider_adapters.search_adapters.tavily_search_provider import (
     TavilySearchProvider,
 )
 
+from app.provider_adapters.search_adapters.tavily_extract_provider import (
+    TavilyExtractProvider,
+)
+
 from app.providers import (
     PriorityFinanceProvider,
     DemoSocialProvider,
@@ -32,6 +36,7 @@ yahoo = YahooFinanceProvider()
 
 finance = PriorityFinanceProvider([yahoo, finnhub])
 search = TavilySearchProvider()
+extract = TavilyExtractProvider()
 social = DemoSocialProvider()
 
 llm = ChatOpenAI(model=settings.openai_model, api_key=settings.openai_api_key, temperature=0)
@@ -234,6 +239,9 @@ async def collect_news(state: GraphState):
 
 
     items = _deduplicate_source_items(items)
+
+    # A keresési találatok teljes szövegének lekérése.
+    items = await extract.extract(items)
 
     if items:
         chain = llm.with_structured_output(NewsAnalysis)

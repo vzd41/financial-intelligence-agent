@@ -141,7 +141,7 @@ class TavilySearchProvider:
             "topic": self.topic,
             "max_results": self.max_results,
             "include_answer": False,
-            "include_raw_content": "markdown",
+            "include_raw_content": False,
             "include_images": False,
         }
 
