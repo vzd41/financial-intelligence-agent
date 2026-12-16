@@ -14,19 +14,25 @@ from app.provider_adapters.finance_adapters.finnhub_finance_provider import (
 from app.provider_adapters.finance_adapters.yahoo_finance_provider import (
     YahooFinanceProvider,
 )
+
+from app.provider_adapters.search_adapters.tavily_search_provider import (
+    TavilySearchProvider,
+)
+
 from app.providers import (
     PriorityFinanceProvider,
-    DemoSearchProvider,
     DemoSocialProvider,
 )
 
 
 from app.report import build_markdown
 
-#finance, search, social = DemoFinanceProvider(), DemoSearchProvider(), DemoSocialProvider()
 finnhub = FinnhubFinanceProvider()
 yahoo = YahooFinanceProvider()
-finance, search, social = PriorityFinanceProvider([yahoo, finnhub]), DemoSearchProvider(), DemoSocialProvider()
+
+finance = PriorityFinanceProvider([yahoo, finnhub])
+search = TavilySearchProvider()
+social = DemoSocialProvider()
 
 llm = ChatOpenAI(model=settings.openai_model, api_key=settings.openai_api_key, temperature=0)
 
