@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from typing import TypedDict
 import asyncio
 from langgraph.graph import StateGraph, END
@@ -29,6 +30,155 @@ finance, search, social = PriorityFinanceProvider([yahoo, finnhub]), DemoSearchP
 
 llm = ChatOpenAI(model=settings.openai_model, api_key=settings.openai_api_key, temperature=0)
 
+
+
+def _source_dedup_key(item: SourceItem) -> str:
+    """Stabil kulcs ugyanazon cikk különböző URL-változatainak felismerésére."""
+    raw_url = item.canonical_url or item.url
+
+    if raw_url:
+        parts = urlsplit(raw_url.strip())
+
+        # Követő és kampányparaméterek eltávolítása.
+        ignored_params = {
+            "fbclid",
+            "gclid",
+            "mc_cid",
+            "mc_eid",
+        }
+
+        query = [
+            (key, value)
+            for key, value in parse_qsl(parts.query, keep_blank_values=True)
+            if not key.lower().startswith("utm_")
+            and key.lower() not in ignored_params
+        ]
+
+        normalized_url = urlunsplit((
+            parts.scheme.lower(),
+            parts.netloc.lower(),
+            parts.path.rstrip("/"),
+            urlencode(query, doseq=True),
+            "",
+        ))
+
+        return normalized_url.lower()
+
+    normalized_title = " ".join(item.title.casefold().split())
+    return f"title:{normalized_title}"
+
+
+def _merge_source_items(
+    existing: SourceItem,
+    incoming: SourceItem,
+) -> SourceItem:
+    """Két azonos cikk adatainak összeolvasztása információvesztés nélkül."""
+
+    def prefer_existing(first, second):
+        return first if first not in (None, "") else second
+
+    # A hosszabb szöveg általában teljesebb tartalmat jelent.
+    text = max(
+        (existing.text, incoming.text),
+        key=lambda value: len(value or ""),
+    )
+
+    summary = max(
+        (existing.summary, incoming.summary),
+        key=lambda value: len(value or ""),
+    )
+
+    quality_rank = {
+        "A": 1,
+        "B": 2,
+        "C": 3,
+        "D": 4,
+        "E": 5,
+    }
+
+    quality = min(
+        (existing.quality, incoming.quality),
+        key=lambda value: quality_rank.get(value.value, 99),
+    )
+
+    evidence_class = (
+        existing.evidence_class
+        if existing.evidence_class != EvidenceClass.OTHER
+        else incoming.evidence_class
+    )
+
+    tone = (
+        existing.tone
+        if existing.tone != Tone.UNKNOWN
+        else incoming.tone
+    )
+
+    return existing.model_copy(update={
+        "title": prefer_existing(existing.title, incoming.title),
+        "url": prefer_existing(existing.url, incoming.url),
+        "canonical_url": prefer_existing(
+            existing.canonical_url,
+            incoming.canonical_url,
+        ),
+        "publisher": prefer_existing(
+            existing.publisher,
+            incoming.publisher,
+        ),
+        "source_type": prefer_existing(
+            existing.source_type,
+            incoming.source_type,
+        ),
+        "published_at": prefer_existing(
+            existing.published_at,
+            incoming.published_at,
+        ),
+        "event_date": prefer_existing(
+            existing.event_date,
+            incoming.event_date,
+        ),
+        "text": text,
+        "summary": summary,
+        "evidence_class": evidence_class,
+        "tone": tone,
+        "relevance": max(existing.relevance, incoming.relevance),
+        "quality": quality,
+        "original_source_id": prefer_existing(
+            existing.original_source_id,
+            incoming.original_source_id,
+        ),
+        "duplicate_group_id": prefer_existing(
+            existing.duplicate_group_id,
+            incoming.duplicate_group_id,
+        ),
+        "metadata": {
+            **incoming.metadata,
+            **existing.metadata,
+        },
+    })
+
+
+def _deduplicate_source_items(
+    items: list[SourceItem],
+) -> list[SourceItem]:
+    """Azonos cikkek összevonása, az összes elérhető tartalom megőrzésével."""
+    deduplicated = {}
+
+    for item in items:
+        key = _source_dedup_key(item)
+
+        if key in deduplicated:
+            deduplicated[key] = _merge_source_items(
+                deduplicated[key],
+                item,
+            )
+        else:
+            deduplicated[key] = item
+
+    return list(deduplicated.values())
+
+
+
+
 class GraphState(TypedDict, total=False):
     request: dict
     instrument: dict
@@ -41,6 +191,7 @@ class GraphState(TypedDict, total=False):
     errors: list[str]
     current_stage: str
 
+
 async def resolve_instrument(state: GraphState):
     req = SecurityInput.model_validate(state["request"])
     profile = await finance.resolve(req)
@@ -48,37 +199,82 @@ async def resolve_instrument(state: GraphState):
     return {"instrument": profile.model_dump(mode="json"),
             "market_data": market.model_dump(mode="json"), "current_stage":"instrument_resolved"}
 
+
 def after_resolution(state: GraphState):
     p = InstrumentProfile.model_validate(state["instrument"])
     return "stop" if p.identity_status in ("ambiguous","not_found") else "continue"
 
+
 async def collect_news(state: GraphState):
     req = SecurityInput.model_validate(state["request"])
     p = InstrumentProfile.model_validate(state["instrument"])
+
     start = (datetime.now(timezone.utc)-timedelta(days=req.lookback_days)).date().isoformat()
+
     terms = list(dict.fromkeys([p.canonical_name or req.identifier, p.ticker or req.identifier, p.isin or req.identifier]))
     tasks = [search.search(f'"{term}"', start_date=start,
              source_classes=["news","official","analyst","specialist"]) for term in terms]
+    
     if req.include_social:
         tasks += [social.search_social(f'"{term}"', start_date=start) for term in terms]
+
     batches = await asyncio.gather(*tasks, return_exceptions=True)
     items = []
     errors = list(state.get("errors", []))
+
     for batch in batches:
         if isinstance(batch, Exception): errors.append(f"provider error: {batch}")
         else: items.extend(batch)
-    dedup = {(x.canonical_url or x.url or x.title).lower(): x for x in items}
-    items = list(dedup.values())
+
+
+    items = _deduplicate_source_items(items)
+
     if items:
         chain = llm.with_structured_output(NewsAnalysis)
-        prompt = "Classify facts, claims, opinions and speculation; synthesize narratives. Do not invent.\n" + "\n".join(
-            f"{x.title} | {x.publisher} | {x.url} | {x.summary or x.text or ''}" for x in items)
+
+        articles = []
+
+        for index, item in enumerate(items, start=1):
+            articles.append(
+                f"""
+                    ARTICLE {index}
+                    Title: {item.title}
+                    Publisher: {item.publisher or "Unknown"}
+                    URL: {item.url or item.canonical_url or "Unavailable"}
+                    Published at: {item.published_at or "Unknown"}
+
+                    SUMMARY:
+                    {item.summary or "Not available"}
+
+                    FULL ARTICLE TEXT:
+                    {item.text or "Not available"}
+                """
+            )
+
+        prompt = (
+            "Analyze the following financial news and source materials.\n"
+            "Classify facts, claims, opinions and speculation.\n"
+            "Synthesize narratives without inventing information.\n"
+            "Use the full article text when available, not only the summary.\n"
+            "Clearly distinguish reported facts from opinions and speculation.\n"
+            + "\n".join(articles)
+        )
+
         analysis = await chain.ainvoke(prompt)
         analysis.news_items = items
+
     else:
-        analysis = NewsAnalysis(limitations=["No search results; configure live provider adapters."])
+        analysis = NewsAnalysis(
+            limitations=[
+                "No search results; configure live provider adapters."
+            ]
+        )
+
+    
+
     return {"source_items":[x.model_dump(mode="json") for x in items],
             "news_analysis":analysis.model_dump(mode="json"),"errors":errors,"current_stage":"news_analyzed"}
+
 
 async def generate_hypotheses(state: GraphState):
     p = InstrumentProfile.model_validate(state["instrument"])
@@ -92,36 +288,156 @@ async def generate_hypotheses(state: GraphState):
     hs = await chain.ainvoke(prompt)
     return {"hypothesis_set":hs.model_dump(mode="json"),"current_stage":"hypotheses_generated"}
 
+
+
 async def hunt_signals(state: GraphState):
     req = SecurityInput.model_validate(state["request"])
     hs = HypothesisSet.model_validate(state["hypothesis_set"])
-    start = (datetime.now(timezone.utc)-timedelta(days=req.lookback_days)).date().isoformat()
+
+    start = (
+        datetime.now(timezone.utc)
+        - timedelta(days=req.lookback_days)
+    ).date().isoformat()
+
     qmap = []
-    for h in hs.hypotheses:
-        qmap += [(h.id,q) for q in h.search_queries]
-        qmap += [(h.id,q) for q in h.disconfirming_signals[:2]]
+
+    for hypothesis in hs.hypotheses:
+        qmap += [
+            (hypothesis.id, query)
+            for query in hypothesis.search_queries
+        ]
+
+        qmap += [
+            (hypothesis.id, query)
+            for query in hypothesis.disconfirming_signals[:2]
+        ]
+
     qmap = qmap[:40]
-    batches = await asyncio.gather(*(search.search(q,start_date=start,
-        source_classes=["news","official","analyst","specialist"]) for _,q in qmap), return_exceptions=True)
-    signals, grouped = [], {}
-    for (hid,q), batch in zip(qmap,batches):
-        if isinstance(batch,Exception): continue
-        for x in batch:
-            signals.append(Signal(id=x.id,hypothesis_id=hid,title=x.title,
-                claim_summary=x.summary or x.text or x.title,url=x.url,publisher=x.publisher,
-                source_type=x.source_type,published_at=x.published_at,event_date=x.event_date,
-                query=q,evidence_class=x.evidence_class,quality=x.quality,
-                independent_event_id=x.duplicate_group_id or x.id))
-            grouped.setdefault(hid,[]).append(x)
-    metrics=[]
-    for h in hs.hypotheses:
-        rows=grouped.get(h.id,[])
-        metrics.append(FrequencyMetric(hypothesis_id=h.id,raw_mentions=len(rows),
-            unique_sources=len({x.publisher or x.url or x.id for x in rows}),
-            independent_events=len({x.duplicate_group_id or x.id for x in rows})))
-    result=SignalAnalysis(signals=signals,frequency=metrics,
-        coverage_notes=[f"{len(qmap)} targeted queries attempted."])
-    return {"signal_analysis":result.model_dump(mode="json"),"current_stage":"signals_analyzed"}
+
+    batches = await asyncio.gather(
+        *[
+            search.search(
+                query,
+                start_date=start,
+                source_classes=[
+                    "news",
+                    "official",
+                    "analyst",
+                    "specialist",
+                ],
+            )
+            for _, query in qmap
+        ],
+        return_exceptions=True,
+    )
+
+    # Hipotézisenként tároljuk az egyedi cikkeket.
+    # Ugyanaz a cikk több keresési lekérdezésből is érkezhet.
+    grouped = {}
+
+    for (hypothesis_id, query), batch in zip(qmap, batches):
+        if isinstance(batch, Exception):
+            continue
+
+        hypothesis_items = grouped.setdefault(
+            hypothesis_id,
+            {},
+        )
+
+        for item in batch:
+            key = _source_dedup_key(item)
+
+            if key in hypothesis_items:
+                existing_item, original_query = hypothesis_items[key]
+
+                hypothesis_items[key] = (
+                    _merge_source_items(existing_item, item),
+                    original_query,
+                )
+            else:
+                hypothesis_items[key] = (item, query)
+
+    signals = []
+    metrics = []
+
+    for hypothesis in hs.hypotheses:
+        entries = grouped.get(hypothesis.id, {})
+
+        rows = [
+            (item, query)
+            for item, query in entries.values()
+        ]
+
+        for item, query in rows:
+            independent_event_id = (
+                item.duplicate_group_id
+                or _source_dedup_key(item)
+            )
+
+            signals.append(
+                Signal(
+                    id=item.id,
+                    hypothesis_id=hypothesis.id,
+                    title=item.title,
+                    claim_summary=(
+                        item.summary
+                        or item.text
+                        or item.title
+                    ),
+                    url=item.url or item.canonical_url,
+                    publisher=item.publisher,
+                    source_type=item.source_type,
+                    published_at=item.published_at,
+                    event_date=item.event_date,
+                    query=query,
+                    evidence_class=item.evidence_class,
+                    quality=item.quality,
+                    independent_event_id=independent_event_id,
+                )
+            )
+
+        # A forrásokat publisher szerint számoljuk.
+        unique_sources = {
+            (
+                item.publisher.casefold().strip()
+                if item.publisher
+                else (
+                    urlsplit(item.url or item.canonical_url).netloc.lower()
+                    or item.id
+                )
+            )
+            for item, _ in rows
+        }
+
+        # Azonos duplicate_group_id azonos eseményt jelent.
+        independent_events = {
+            item.duplicate_group_id or _source_dedup_key(item)
+            for item, _ in rows
+        }
+
+        metrics.append(
+            FrequencyMetric(
+                hypothesis_id=hypothesis.id,
+                raw_mentions=len(rows),
+                unique_sources=len(unique_sources),
+                independent_events=len(independent_events),
+            )
+        )
+
+    result = SignalAnalysis(
+        signals=signals,
+        frequency=metrics,
+        coverage_notes=[
+            f"{len(qmap)} targeted queries attempted.",
+            "Duplicate search results were merged per hypothesis.",
+        ],
+    )
+
+    return {
+        "signal_analysis": result.model_dump(mode="json"),
+        "current_stage": "signals_analyzed",
+    }
+
 
 async def make_report(state: GraphState):
     p=InstrumentProfile.model_validate(state["instrument"])
@@ -130,6 +446,7 @@ async def make_report(state: GraphState):
     h=HypothesisSet.model_validate(state["hypothesis_set"])
     s=SignalAnalysis.model_validate(state["signal_analysis"])
     return {"markdown_report":build_markdown(p,m,n,h,s),"current_stage":"completed"}
+
 
 def build_graph(checkpointer=None):
     g=StateGraph(GraphState)
