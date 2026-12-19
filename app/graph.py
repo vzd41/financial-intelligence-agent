@@ -479,17 +479,39 @@ async def collect_news(state: GraphState):
             "news_analysis":analysis.model_dump(mode="json"),"errors":errors,"current_stage":"news_analyzed"}
 
 
+
 async def generate_hypotheses(state: GraphState):
     p = InstrumentProfile.model_validate(state["instrument"])
+    m = MarketData.model_validate(state["market_data"])
     n = NewsAnalysis.model_validate(state["news_analysis"])
     req = SecurityInput.model_validate(state["request"])
+
+    # Feladatspecifikus prompt betöltése.
+    prompt = load_prompt(
+        "hypothesis_generation.md",
+        max_per_direction=req.max_hypotheses_per_direction,
+        instrument_name=p.canonical_name or req.identifier,
+        identifier=p.ticker or p.isin or req.identifier,
+        instrument_profile=p.model_dump_json(indent=2),
+        market_data=m.model_dump_json(indent=2),
+        news_analysis=n.model_dump_json(indent=2),
+    )
+
+    # Közös rendszerutasítás betöltése.
+    system_prompt = load_prompt("system.md")
+
+    # Strukturált LLM-válasz.
     chain = llm.with_structured_output(HypothesisSet)
-    prompt = (f"Generate up to {req.max_hypotheses_per_direction} positive and negative hypotheses "
-        f"for {p.canonical_name or req.identifier}. Asset type: {p.asset_type}. "
-        "Include confirming/disconfirming evidence and 2-5 queries per hypothesis. "
-        "They are hypotheses, not facts. Context: "+n.model_dump_json())
-    hs = await chain.ainvoke(prompt)
-    return {"hypothesis_set":hs.model_dump(mode="json"),"current_stage":"hypotheses_generated"}
+
+    hs = await chain.ainvoke([
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=prompt),
+    ])
+
+    return {
+        "hypothesis_set": hs.model_dump(mode="json"),
+        "current_stage": "hypotheses_generated",
+    }
 
 
 
