@@ -515,6 +515,27 @@ async def generate_hypotheses(state: GraphState):
 
 
 
+def after_hypotheses(state: GraphState):
+    hs = HypothesisSet.model_validate(
+        state["hypothesis_set"]
+    )
+
+    return "signals" if hs.hypotheses else "skip_signals"
+
+
+def skip_signal_hunt(state: GraphState):
+    return {
+        "signal_analysis": SignalAnalysis(
+            coverage_notes=[
+                "Signal search skipped because no research hypotheses were generated."
+            ],
+        ).model_dump(mode="json"),
+        "current_stage": "signals_skipped",
+    }
+
+
+
+
 async def hunt_signals(state: GraphState):
     req = SecurityInput.model_validate(state["request"])
     hs = HypothesisSet.model_validate(state["hypothesis_set"])
@@ -888,14 +909,107 @@ async def make_report(state: GraphState):
 
 
 
-
 def build_graph(checkpointer=None):
-    g=StateGraph(GraphState)
-    for name,node in [("resolve",resolve_instrument),("news",collect_news),
-        ("hypotheses",generate_hypotheses),("signals",hunt_signals),("report",make_report)]:
-        g.add_node(name,node)
+    g = StateGraph(GraphState)
+
+    # --------------------------------------------------
+    # 1. Node-ok regisztrálása
+    # --------------------------------------------------
+
+    g.add_node(
+        "resolve",
+        resolve_instrument,
+    )
+
+    g.add_node(
+        "news",
+        collect_news,
+    )
+
+    g.add_node(
+        "hypotheses",
+        generate_hypotheses,
+    )
+
+    g.add_node(
+        "signals",
+        hunt_signals,
+    )
+
+    g.add_node(
+        "skip_signals",
+        skip_signal_hunt,
+    )
+
+    g.add_node(
+        "report",
+        make_report,
+    )
+
+    # --------------------------------------------------
+    # 2. Kezdőpont
+    # --------------------------------------------------
+
     g.set_entry_point("resolve")
-    g.add_conditional_edges("resolve",after_resolution,{"stop":END,"continue":"news"})
-    g.add_edge("news","hypotheses"); g.add_edge("hypotheses","signals")
-    g.add_edge("signals","report"); g.add_edge("report",END)
-    return g.compile(checkpointer=checkpointer)
+
+    # --------------------------------------------------
+    # 3. Instrumentumazonosítás utáni elágazás
+    # --------------------------------------------------
+
+    g.add_conditional_edges(
+        "resolve",
+        after_resolution,
+        {
+            "stop": END,
+            "continue": "news",
+        },
+    )
+
+    # --------------------------------------------------
+    # 4. Hírek -> hipotézisek
+    # --------------------------------------------------
+
+    g.add_edge(
+        "news",
+        "hypotheses",
+    )
+
+    # --------------------------------------------------
+    # 5. Hipotézisek utáni elágazás
+    # --------------------------------------------------
+
+    g.add_conditional_edges(
+        "hypotheses",
+        after_hypotheses,
+        {
+            "signals": "signals",
+            "skip_signals": "skip_signals",
+        },
+    )
+
+    # --------------------------------------------------
+    # 6. Jelvadászat vagy kihagyás -> riport
+    # --------------------------------------------------
+
+    g.add_edge(
+        "signals",
+        "report",
+    )
+
+    g.add_edge(
+        "skip_signals",
+        "report",
+    )
+
+    # --------------------------------------------------
+    # 7. Workflow lezárása
+    # --------------------------------------------------
+
+    g.add_edge(
+        "report",
+        END,
+    )
+
+    return g.compile(
+        checkpointer=checkpointer,
+    )
