@@ -19,9 +19,6 @@ from app.provider_adapters.search_adapters.tavily_search_provider import (
     TavilySearchProvider,
 )
 
-from app.provider_adapters.search_adapters.tavily_extract_provider import (
-    TavilyExtractProvider,
-)
 
 from app.providers import (
     PriorityFinanceProvider,
@@ -30,6 +27,10 @@ from app.providers import (
 
 
 from app.report import build_markdown
+
+from pathlib import Path
+from langchain_core.messages import SystemMessage, HumanMessage
+
 
 finnhub = FinnhubFinanceProvider()
 yahoo = YahooFinanceProvider()
@@ -40,6 +41,161 @@ search = TavilySearchProvider()
 social = DemoSocialProvider()
 
 llm = ChatOpenAI(model=settings.openai_model, api_key=settings.openai_api_key, temperature=0)
+
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+PROMPTS_DIR = BASE_DIR / "prompts"
+
+
+def load_prompt(
+    prompt_name: str,
+    **variables,
+) -> str:
+    """
+    Prompt betöltése a prompts könyvtárból,
+    majd a változók behelyettesítése.
+    """
+    prompt_path = PROMPTS_DIR / prompt_name
+
+    if not prompt_path.is_file():
+        raise FileNotFoundError(
+            f"Prompt file not found: {prompt_path}"
+        )
+
+    template = prompt_path.read_text(encoding="utf-8")
+
+    try:
+        return template.format(**variables)
+    except KeyError as exc:
+        raise ValueError(
+            f"Missing prompt variable {exc} in {prompt_name}"
+        ) from exc
+
+
+
+# ----- Keresési Segédfüggvények -----
+
+
+def _unique_queries(queries: list[str]) -> list[str]:
+    """Üres és duplikált keresőkifejezések eltávolítása."""
+    result = []
+    seen = set()
+
+    for query in queries:
+        query = " ".join(query.split())
+        key = query.casefold()
+
+        if query and key not in seen:
+            seen.add(key)
+            result.append(query)
+
+    return result
+
+
+def _build_news_search_tiers(
+    p: InstrumentProfile,
+    req: SecurityInput,
+) -> list[tuple[int, list[str]]]:
+    """
+    Lépcsőzetes keresési stratégia:
+    szűk instrumentumkereséstől a tágabb vállalati és szektorhírekig.
+    """
+
+    name = p.canonical_name or req.identifier
+    ticker = p.ticker
+    isin = p.isin
+    issuer = p.issuer
+
+    sector = p.sector
+    industry = p.industry
+
+    asset_type = str(p.asset_type)
+
+    asset_keywords = {
+        "equity": "stock shares equity",
+        "etf": "ETF fund",
+        "fund": "investment fund",
+        "bond": "bond fixed income debt",
+        "commodity_linked": "commodity investment",
+    }.get(asset_type, "financial instrument investment")
+
+    # 1. kör: közvetlen instrumentumazonosítók.
+    identity_queries = []
+
+    if ticker:
+        identity_queries.append(
+            f'"{ticker}" {asset_keywords} financial news'
+        )
+
+    if name:
+        identity_queries.append(
+            f'"{name}" {asset_keywords} news'
+        )
+
+    if isin:
+        identity_queries.append(
+            f'"{isin}" financial news market'
+        )
+
+    # 2. kör: vállalati és pénzügyi események.
+    company_queries = [
+        f'"{name}" earnings financial results',
+        f'"{name}" business updates financial outlook',
+        f'"{name}" investment guidance revenue growth',
+    ]
+
+    if issuer and issuer.casefold() != name.casefold():
+        company_queries.extend([
+            f'"{issuer}" financial news',
+            f'"{issuer}" earnings results business updates',
+        ])
+
+    if ticker:
+        company_queries.append(
+            f'"{ticker}" market performance financial developments'
+        )
+
+    # 3. kör: vállalati hírek szektor- és iparági kontextussal.
+    sector_queries = []
+
+    if sector:
+        sector_queries.extend([
+            f'"{name}" "{sector}" industry news',
+            f'"{name}" "{sector}" market trends developments',
+            f'"{name}" "{sector}" regulation competition investment',
+        ])
+
+    if industry:
+        sector_queries.extend([
+            f'"{name}" "{industry}" industry developments',
+            f'"{name}" "{industry}" demand competition outlook',
+        ])
+
+    # 4. kör: tágabb, hosszabb távú vállalati és piaci keresés.
+    broad_queries = [
+        f'"{name}" investor relations press release',
+        f'"{name}" strategic developments expansion acquisition',
+        f'"{name}" regulatory developments legal proceedings',
+        f'"{name}" market outlook industry trends',
+    ]
+
+    if sector:
+        broad_queries.extend([
+            f'"{name}" "{sector}" investment market outlook',
+            f'"{sector}" industry developments financial markets',
+        ])
+
+    if industry:
+        broad_queries.append(
+            f'"{industry}" industry outlook financial news'
+        )
+
+    return [
+        (req.lookback_days, _unique_queries(identity_queries)),
+        (max(req.lookback_days, 30), _unique_queries(company_queries)),
+        (max(req.lookback_days, 90), _unique_queries(sector_queries)),
+        (365, _unique_queries(broad_queries)),
+    ]
 
 
 
@@ -220,27 +376,54 @@ async def collect_news(state: GraphState):
     req = SecurityInput.model_validate(state["request"])
     p = InstrumentProfile.model_validate(state["instrument"])
 
-    start = (datetime.now(timezone.utc)-timedelta(days=req.lookback_days)).date().isoformat()
-
-    terms = list(dict.fromkeys([p.canonical_name or req.identifier, p.ticker or req.identifier, p.isin or req.identifier]))
-    tasks = [search.search(f'"{term}"', start_date=start) for term in terms]
-    
-    if req.include_social:
-        tasks += [social.search_social(f'"{term}"', start_date=start) for term in terms]
-
-    batches = await asyncio.gather(*tasks, return_exceptions=True)
-    items = []
     errors = list(state.get("errors", []))
 
-    for batch in batches:
-        if isinstance(batch, Exception): errors.append(f"provider error: {batch}")
-        else: items.extend(batch)
+    search_tiers = _build_news_search_tiers(p, req)
+
+    items = []
+
+    # Tavily keresés: csak találat nélküli kör esetén bővítünk.
+    for days, queries in search_tiers:
+        if not queries:
+            continue
+
+        start = (datetime.now(timezone.utc) - timedelta(days=days)).date().isoformat()
+
+        batches = await asyncio.gather(
+            *[
+                search.search(
+                    query,
+                    start_date=start,
+                )
+                for query in queries
+            ],
+            return_exceptions=True,
+        )
+
+        tier_items = []
+
+        for query, batch in zip(queries, batches):
+            if isinstance(batch, Exception):
+                errors.append(
+                    f"Tavily search error ({query}): {batch}"
+                )
+            else:
+                tier_items.extend(batch)
+
+        tier_items = _deduplicate_source_items(tier_items)
+
+        print(
+            f"News search: {days} days, "
+            f"{len(queries)} queries, "
+            f"{len(tier_items)} results"
+        )
+
+        if tier_items:
+            items = tier_items
+            break
 
 
     items = _deduplicate_source_items(items)
-
-    # A keresési találatok teljes szövegének lekérése.
-    #items = await extract.extract(items)
 
     if items:
         chain = llm.with_structured_output(NewsAnalysis)
@@ -264,16 +447,23 @@ async def collect_news(state: GraphState):
                 """
             )
 
-        prompt = (
-            "Analyze the following financial news and source materials.\n"
-            "Classify facts, claims, opinions and speculation.\n"
-            "Synthesize narratives without inventing information.\n"
-            "Use the full article text when available, not only the summary.\n"
-            "Clearly distinguish reported facts from opinions and speculation.\n"
-            + "\n".join(articles)
+
+        prompt = load_prompt(
+            "news_analysis.md",
+            instrument_name=p.canonical_name or req.identifier,
+            ticker_or_isin=p.ticker or p.isin or req.identifier,
+            start_date=start,
+            end_date=datetime.now(timezone.utc).date().isoformat(),
+            articles="\n".join(articles),
         )
 
-        analysis = await chain.ainvoke(prompt)
+        system_prompt = load_prompt("system.md")
+
+        analysis = await chain.ainvoke([
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=prompt),
+        ])
+
         analysis.news_items = items
 
     else:
