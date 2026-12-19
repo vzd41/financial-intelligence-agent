@@ -518,26 +518,59 @@ async def generate_hypotheses(state: GraphState):
 async def hunt_signals(state: GraphState):
     req = SecurityInput.model_validate(state["request"])
     hs = HypothesisSet.model_validate(state["hypothesis_set"])
+    p = InstrumentProfile.model_validate(state["instrument"])
+
+    errors = list(state.get("errors", []))
 
     start = (
         datetime.now(timezone.utc)
         - timedelta(days=req.lookback_days)
     ).date().isoformat()
 
-    qmap = []
+    # --------------------------------------------------
+    # 1. Keresési lekérdezések összeállítása
+    # --------------------------------------------------
+
+    query_map = []
 
     for hypothesis in hs.hypotheses:
-        qmap += [
-            (hypothesis.id, query)
-            for query in hypothesis.search_queries
-        ]
+        queries = _unique_queries(hypothesis.search_queries)
 
-        qmap += [
-            (hypothesis.id, query)
-            for query in hypothesis.disconfirming_signals[:2]
-        ]
+        query_map.append({
+            "hypothesis_id": hypothesis.id,
+            "queries": queries,
+        })
 
-    qmap = qmap[:40]
+    # Maximum 40 keresés, hipotézisenként arányosan elosztva.
+    selected_queries = []
+
+    max_total_queries = 40
+    max_rounds = max(
+        (len(item["queries"]) for item in query_map),
+        default=0,
+    )
+
+    for round_index in range(max_rounds):
+        for item in query_map:
+            queries = item["queries"]
+
+            if round_index < len(queries):
+                selected_queries.append(
+                    (
+                        item["hypothesis_id"],
+                        queries[round_index],
+                    )
+                )
+
+                if len(selected_queries) >= max_total_queries:
+                    break
+
+        if len(selected_queries) >= max_total_queries:
+            break
+
+    # --------------------------------------------------
+    # 2. Keresések végrehajtása
+    # --------------------------------------------------
 
     batches = await asyncio.gather(
         *[
@@ -545,117 +578,260 @@ async def hunt_signals(state: GraphState):
                 query,
                 start_date=start,
             )
-            for _, query in qmap
+            for _, query in selected_queries
         ],
         return_exceptions=True,
     )
 
-    # Hipotézisenként tároljuk az egyedi cikkeket.
-    # Ugyanaz a cikk több keresési lekérdezésből is érkezhet.
-    grouped = {}
+    # --------------------------------------------------
+    # 3. Találatok hipotézisenkénti csoportosítása
+    # --------------------------------------------------
 
-    for (hypothesis_id, query), batch in zip(qmap, batches):
+    grouped = {
+        hypothesis.id: {}
+        for hypothesis in hs.hypotheses
+    }
+
+    successful_queries = set()
+
+    for (hypothesis_id, query), batch in zip(
+        selected_queries,
+        batches,
+    ):
         if isinstance(batch, Exception):
+            errors.append(
+                f"Signal search error "
+                f"({hypothesis_id}, {query}): {batch}"
+            )
             continue
 
-        hypothesis_items = grouped.setdefault(
-            hypothesis_id,
-            {},
-        )
+        successful_queries.add(hypothesis_id)
+
+        hypothesis_items = grouped[hypothesis_id]
 
         for item in batch:
             key = _source_dedup_key(item)
 
             if key in hypothesis_items:
-                existing_item, original_query = hypothesis_items[key]
+                existing_item, original_query = (
+                    hypothesis_items[key]
+                )
 
                 hypothesis_items[key] = (
                     _merge_source_items(existing_item, item),
                     original_query,
                 )
             else:
-                hypothesis_items[key] = (item, query)
+                hypothesis_items[key] = (
+                    item,
+                    query,
+                )
 
-    signals = []
-    metrics = []
+    # --------------------------------------------------
+    # 4. A keresési eredmények előkészítése az LLM számára
+    # --------------------------------------------------
+
+    search_results = []
 
     for hypothesis in hs.hypotheses:
-        entries = grouped.get(hypothesis.id, {})
+        entries = grouped[hypothesis.id]
 
-        rows = [
-            (item, query)
-            for item, query in entries.values()
+        for item, query in entries.values():
+            search_results.append({
+                "hypothesis_id": hypothesis.id,
+                "query": query,
+                "source": item.model_dump(
+                    mode="json"
+                ),
+            })
+
+    # --------------------------------------------------
+    # 5. Signal analysis prompt betöltése
+    # --------------------------------------------------
+
+    prompt = load_prompt(
+        "signal_analysis.md",
+        instrument_name=(
+            p.canonical_name
+            or req.identifier
+        ),
+        hypotheses=hs.model_dump_json(
+            indent=2
+        ),
+        search_results="\n".join(
+            str(item)
+            for item in search_results
+        ),
+    )
+
+    system_prompt = load_prompt("system.md")
+
+    # --------------------------------------------------
+    # 6. Strukturált bizonyítékértékelés
+    # --------------------------------------------------
+
+    chain = llm.with_structured_output(
+        SignalAnalysis
+    )
+
+    analysis = await chain.ainvoke([
+        SystemMessage(content=system_prompt),
+        HumanMessage(content=prompt),
+    ])
+
+    # --------------------------------------------------
+    # 7. A frekvenciametrikák determinisztikus számítása
+    # --------------------------------------------------
+
+    frequency = []
+
+    for hypothesis in hs.hypotheses:
+        hypothesis_signals = [
+            signal
+            for signal in analysis.signals
+            if signal.hypothesis_id == hypothesis.id
         ]
 
-        for item, query in rows:
-            independent_event_id = (
-                item.duplicate_group_id
-                or _source_dedup_key(item)
-            )
+        # Egyedi források.
+        unique_sources = set()
 
-            signals.append(
-                Signal(
-                    id=item.id,
-                    hypothesis_id=hypothesis.id,
-                    title=item.title,
-                    claim_summary=(
-                        item.summary
-                        or item.text
-                        or item.title
-                    ),
-                    url=item.url or item.canonical_url,
-                    publisher=item.publisher,
-                    source_type=item.source_type,
-                    published_at=item.published_at,
-                    event_date=item.event_date,
-                    query=query,
-                    evidence_class=item.evidence_class,
-                    quality=item.quality,
-                    independent_event_id=independent_event_id,
+        for signal in hypothesis_signals:
+            if signal.publisher:
+                source_key = (
+                    signal.publisher.casefold().strip()
                 )
-            )
-
-        # A forrásokat publisher szerint számoljuk.
-        unique_sources = {
-            (
-                item.publisher.casefold().strip()
-                if item.publisher
-                else (
-                    urlsplit(item.url or item.canonical_url).netloc.lower()
-                    or item.id
+            elif signal.url:
+                source_key = (
+                    urlsplit(signal.url).netloc.lower()
                 )
-            )
-            for item, _ in rows
-        }
+            else:
+                source_key = signal.id
 
-        # Azonos duplicate_group_id azonos eseményt jelent.
+            unique_sources.add(source_key)
+
+        # Független események.
         independent_events = {
-            item.duplicate_group_id or _source_dedup_key(item)
-            for item, _ in rows
+            signal.independent_event_id or signal.id
+            for signal in hypothesis_signals
         }
 
-        metrics.append(
+        # Támogató és cáfoló jelek.
+        supporting_signals = sum(
+            signal.stance == "supporting"
+            for signal in hypothesis_signals
+        )
+
+        contradicting_signals = sum(
+            signal.stance == "contradicting"
+            for signal in hypothesis_signals
+        )
+
+        # Elérhető publikációs dátumok.
+        published_dates = [
+            signal.published_at
+            for signal in hypothesis_signals
+            if signal.published_at is not None
+        ]
+
+        # Napi megjelenések.
+        daily_counts = {}
+
+        for published_at in published_dates:
+            day = published_at.date().isoformat()
+
+            daily_counts[day] = (
+                daily_counts.get(day, 0) + 1
+            )
+
+        frequency.append(
             FrequencyMetric(
                 hypothesis_id=hypothesis.id,
-                raw_mentions=len(rows),
+                raw_mentions=len(hypothesis_signals),
                 unique_sources=len(unique_sources),
                 independent_events=len(independent_events),
+                supporting_signals=supporting_signals,
+                contradicting_signals=contradicting_signals,
+                first_seen=(
+                    min(published_dates)
+                    if published_dates
+                    else None
+                ),
+                last_seen=(
+                    max(published_dates)
+                    if published_dates
+                    else None
+                ),
+                daily_counts=daily_counts,
             )
         )
 
+    # --------------------------------------------------
+    # 8. Lefedettség és hiányzó találatok
+    # --------------------------------------------------
+
+    not_found = list(analysis.not_found)
+
+    for hypothesis in hs.hypotheses:
+        hypothesis_signals = [
+            signal
+            for signal in analysis.signals
+            if signal.hypothesis_id == hypothesis.id
+        ]
+
+        if not hypothesis_signals:
+            note = (
+                f"{hypothesis.id}: "
+                "Not found in searched sources."
+            )
+
+            if note not in not_found:
+                not_found.append(note)
+
+    coverage_notes = list(analysis.coverage_notes)
+
+    coverage_notes.append(
+        f"{len(selected_queries)} targeted queries attempted."
+    )
+
+    coverage_notes.append(
+        f"{len(search_results)} unique "
+        "hypothesis-result pairs evaluated."
+    )
+
+    coverage_notes.append(
+        f"{len(errors)} search errors occurred."
+    )
+
+    coverage_notes.append(
+        "Frequency metrics were calculated "
+        "from the evaluated signals."
+    )
+
+    # --------------------------------------------------
+    # 9. Végleges SignalAnalysis
+    # --------------------------------------------------
+
     result = SignalAnalysis(
-        signals=signals,
-        frequency=metrics,
-        coverage_notes=[
-            f"{len(qmap)} targeted queries attempted.",
-            "Duplicate search results were merged per hypothesis.",
-        ],
+        signals=analysis.signals,
+        frequency=frequency,
+        coverage_notes=coverage_notes,
+        not_found=not_found,
     )
 
     return {
-        "signal_analysis": result.model_dump(mode="json"),
+        "signal_analysis": result.model_dump(
+            mode="json"
+        ),
+        "errors": errors,
         "current_stage": "signals_analyzed",
     }
+
+
+
+
+
+
+
 
 
 async def make_report(state: GraphState):
