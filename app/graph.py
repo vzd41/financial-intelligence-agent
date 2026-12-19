@@ -828,19 +828,65 @@ async def hunt_signals(state: GraphState):
 
 
 
-
-
-
-
-
-
 async def make_report(state: GraphState):
-    p=InstrumentProfile.model_validate(state["instrument"])
-    m=MarketData.model_validate(state["market_data"])
-    n=NewsAnalysis.model_validate(state["news_analysis"])
-    h=HypothesisSet.model_validate(state["hypothesis_set"])
-    s=SignalAnalysis.model_validate(state["signal_analysis"])
-    return {"markdown_report":build_markdown(p,m,n,h,s),"current_stage":"completed"}
+    # --------------------------------------------------
+    # 1. Input adatok validálása
+    # --------------------------------------------------
+
+    p = InstrumentProfile.model_validate(
+        state["instrument"]
+    )
+
+    m = MarketData.model_validate(
+        state["market_data"]
+    )
+
+    n = NewsAnalysis.model_validate(
+        state["news_analysis"]
+    )
+
+    h = HypothesisSet.model_validate(
+        state["hypothesis_set"]
+    )
+
+    s = SignalAnalysis.model_validate(
+        state["signal_analysis"]
+    )
+
+    errors = list(state.get("errors", []))
+
+    # --------------------------------------------------
+    # 2. Riport elkészítése
+    # --------------------------------------------------
+
+    markdown_report = build_markdown(
+        p,
+        m,
+        n,
+        h,
+        s,
+    )
+
+    # --------------------------------------------------
+    # 3. Workflow hibák hozzáadása
+    # --------------------------------------------------
+
+    if errors:
+        markdown_report += "\n\n## 8. Workflow hibák\n"
+
+        for error in errors:
+            markdown_report += f"\n- {error}"
+
+    # --------------------------------------------------
+    # 4. Eredmény visszaadása
+    # --------------------------------------------------
+
+    return {
+        "markdown_report": markdown_report,
+        "current_stage": "completed",
+    }
+
+
 
 
 def build_graph(checkpointer=None):
