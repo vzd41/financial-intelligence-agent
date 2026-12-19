@@ -76,7 +76,6 @@ class TavilySearchProvider:
         self,
         result: dict,
         query: str,
-        source_classes: list[str] | None,
     ) -> SourceItem | None:
         title = (result.get("title") or "").strip()
         url = (result.get("url") or "").strip() or None
@@ -116,7 +115,6 @@ class TavilySearchProvider:
                 "provider": "tavily",
                 "query": query,
                 "tavily_score": score,
-                "requested_source_classes": source_classes or [],
                 "raw_content_available": full_text is not None,
             },
         )
@@ -126,7 +124,6 @@ class TavilySearchProvider:
         query: str,
         *,
         start_date: str | None = None,
-        source_classes: list[str] | None = None,
     ) -> list[SourceItem]:
         if not query or not query.strip():
             return []
@@ -141,7 +138,7 @@ class TavilySearchProvider:
             "topic": self.topic,
             "max_results": self.max_results,
             "include_answer": False,
-            "include_raw_content": False,
+            "include_raw_content": True,
             "include_images": False,
         }
 
@@ -160,7 +157,6 @@ class TavilySearchProvider:
             item = self._to_source_item(
                 result=result,
                 query=query,
-                source_classes=source_classes,
             )
 
             if item is not None:

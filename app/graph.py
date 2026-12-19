@@ -36,7 +36,7 @@ yahoo = YahooFinanceProvider()
 
 finance = PriorityFinanceProvider([yahoo, finnhub])
 search = TavilySearchProvider()
-extract = TavilyExtractProvider()
+#extract = TavilyExtractProvider()
 social = DemoSocialProvider()
 
 llm = ChatOpenAI(model=settings.openai_model, api_key=settings.openai_api_key, temperature=0)
@@ -223,8 +223,7 @@ async def collect_news(state: GraphState):
     start = (datetime.now(timezone.utc)-timedelta(days=req.lookback_days)).date().isoformat()
 
     terms = list(dict.fromkeys([p.canonical_name or req.identifier, p.ticker or req.identifier, p.isin or req.identifier]))
-    tasks = [search.search(f'"{term}"', start_date=start,
-             source_classes=["news","official","analyst","specialist"]) for term in terms]
+    tasks = [search.search(f'"{term}"', start_date=start) for term in terms]
     
     if req.include_social:
         tasks += [social.search_social(f'"{term}"', start_date=start) for term in terms]
@@ -241,7 +240,7 @@ async def collect_news(state: GraphState):
     items = _deduplicate_source_items(items)
 
     # A keresési találatok teljes szövegének lekérése.
-    items = await extract.extract(items)
+    #items = await extract.extract(items)
 
     if items:
         chain = llm.with_structured_output(NewsAnalysis)
@@ -333,12 +332,6 @@ async def hunt_signals(state: GraphState):
             search.search(
                 query,
                 start_date=start,
-                source_classes=[
-                    "news",
-                    "official",
-                    "analyst",
-                    "specialist",
-                ],
             )
             for _, query in qmap
         ],
