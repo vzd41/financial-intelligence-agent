@@ -10,6 +10,9 @@ class Settings(BaseSettings):
     openai_api_key: str = ""
     openai_model: str = "gpt-6"
 
+    google_api_key: str = ""
+    google_model: str = "gemini-3.1-flash-lite"
+
     finnhub_api_key: str = ""
     tavily_api_key: str = ""
 

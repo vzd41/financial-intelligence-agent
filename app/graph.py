@@ -3,7 +3,10 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from typing import TypedDict
 import asyncio
 from langgraph.graph import StateGraph, END
+
 from langchain_openai import ChatOpenAI
+from langchain_google_genai import ChatGoogleGenerativeAI
+
 from app.config import settings
 from app.schemas import *
 
@@ -40,7 +43,8 @@ search = TavilySearchProvider()
 #extract = TavilyExtractProvider()
 social = DemoSocialProvider()
 
-llm = ChatOpenAI(model=settings.openai_model, api_key=settings.openai_api_key, temperature=0)
+#llm = ChatOpenAI(model=settings.openai_model, api_key=settings.openai_api_key, temperature=0)
+llm = ChatGoogleGenerativeAI(model=settings.google_model, api_key=settings.google_api_key, temperature=0)
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
