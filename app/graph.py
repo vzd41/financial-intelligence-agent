@@ -84,7 +84,7 @@ EXCLUDED_DOMAINS = [
     "tradingview.com",
     "finviz.com",
     "macrotrends.net",
-    "yahoo.com",
+    #"yahoo.com",
 ]
 
 EXCLUDED_URL_PATTERNS = [
@@ -373,11 +373,32 @@ def _deduplicate_source_items(
 
 
 class NewsRelevanceSelection(BaseModel):
+    status: str = Field(
+        description=(
+            "Evaluation status: success, missing_input, "
+            "insufficient_information, or error."
+        )
+    )
+
     relevant_indices: list[int] = Field(
         default_factory=list,
         description=(
-            "Zero-based indices of the relevant articles "
-            "from the input list."
+            "Zero-based indices of all relevant articles. "
+            "Must be empty if evaluation was unsuccessful."
+        ),
+    )
+
+    evaluated_articles: int = Field(
+        default=0,
+        ge=0,
+        description="Number of articles actually evaluated.",
+    )
+
+    message: str = Field(
+        default="",
+        description=(
+            "Explanation of the evaluation result or "
+            "the problem encountered."
         ),
     )
 
@@ -579,12 +600,44 @@ async def collect_news(state: GraphState):
                 articles="\n\n".join(candidates),
             )
 
+
+
+
+
+            print("\n" + "=" * 80)
+            print("ARTICLES SENT TO GEMINI")
+            print("=" * 80)
+
+            for index, item in enumerate(filtered_items):
+                print(f"\nARTICLE INDEX: {index}")
+                print(f"TITLE: {item.title}")
+                #print(f"PUBLISHER: {item.publisher}")
+                print(f"URL: {item.url}")
+                print(f"SUMMARY: {item.summary}")
+                #print(f"ARTICLE TEXT: {(item.text or item.summary or '')[:6000]}")
+                print("-" * 80)
+
+            print("\n" + "=" * 80)
+            print("GEMINI RELEVANCE FILTER STARTING")
+            print("=" * 80)
+
+            
             relevance_result = await relevance_chain.ainvoke([
                 SystemMessage(
                     content=load_prompt("system.md")
                 ),
                 HumanMessage(content=prompt),
             ])
+            print("\nGEMINI RELEVANCE RESULT:")
+            print(relevance_result.model_dump_json(indent=2))
+
+            if relevance_result.status != "success":
+                print(
+                    f"Relevance evaluation problem: "
+                    f"{relevance_result.message}"
+                )
+                raise SystemExit("Relevance evaluation unsuccessful.")
+
 
             # Érvényes indexek kiválasztása.
             selected_indices = list(dict.fromkeys(

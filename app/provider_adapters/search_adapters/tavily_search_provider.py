@@ -15,8 +15,8 @@ class TavilySearchProvider:
         self,
         api_key: str | None = None,
         *,
-        max_results: int = 10,
-        search_depth: str = "basic",
+        max_results: int = 8,
+        search_depth: str = "advanced",
         topic: str = "news",
     ):
         self.api_key = api_key or settings.tavily_api_key
