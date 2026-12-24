@@ -140,6 +140,7 @@ class TavilySearchProvider:
             "include_answer": False,
             "include_raw_content": True,
             "include_images": False,
+            "exclude_domains": ["tavily.com"],
         }
 
         if start_date:

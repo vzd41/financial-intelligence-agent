@@ -18,7 +18,7 @@ class SourceQuality(StrEnum):
 
 class SecurityInput(BaseModel):
     identifier: str = Field(min_length=1)
-    lookback_days: int = Field(default=7, ge=1, le=90)
+    lookback_days: int = Field(default=30, ge=1, le=90)
     include_social: bool = True
     max_hypotheses_per_direction: int = Field(default=3, ge=1, le=5)
     language: str = "en"

@@ -128,7 +128,8 @@ def _build_news_search_tiers(
 
     if ticker:
         identity_queries.append(
-            f'"{ticker}" {asset_keywords} financial news'
+            #f'"{ticker}" {asset_keywords} financial news'
+            f'"{ticker}" "{name}" company financial news'
         )
 
     if name:
@@ -196,8 +197,8 @@ def _build_news_search_tiers(
 
     return [
         (req.lookback_days, _unique_queries(identity_queries)),
-        (max(req.lookback_days, 30), _unique_queries(company_queries)),
-        (max(req.lookback_days, 90), _unique_queries(sector_queries)),
+        (max(req.lookback_days, 90), _unique_queries(company_queries)),
+        (max(req.lookback_days, 180), _unique_queries(sector_queries)),
         (365, _unique_queries(broad_queries)),
     ]
 
@@ -412,6 +413,16 @@ async def collect_news(state: GraphState):
                     f"Tavily search error ({query}): {batch}"
                 )
             else:
+                print(f"\nQUERY: {query}")
+
+                for item in batch:
+                    print(
+                        f"TITLE: {item.title}\n"
+                        f"PUBLISHER: {item.publisher}\n"
+                        f"SCORE: {item.relevance}\n"
+                        f"URL: {item.url}\n"
+                    )
+
                 tier_items.extend(batch)
 
         tier_items = _deduplicate_source_items(tier_items)
