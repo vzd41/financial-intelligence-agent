@@ -34,6 +34,8 @@ from app.report import build_markdown
 from pathlib import Path
 from langchain_core.messages import SystemMessage, HumanMessage
 
+from pydantic import BaseModel, Field
+
 
 finnhub = FinnhubFinanceProvider()
 yahoo = YahooFinanceProvider()
@@ -76,6 +78,25 @@ def load_prompt(
         ) from exc
 
 
+
+EXCLUDED_DOMAINS = [
+    "tavily.com",
+    "tradingview.com",
+    "finviz.com",
+    "macrotrends.net",
+    "yahoo.com",
+]
+
+EXCLUDED_URL_PATTERNS = [
+    "/quote/",
+    "/quotes/",
+    "/symbol/",
+    "/symbols/",
+    "/chart/",
+    "/charts/",
+    "/stock/",
+    "/stocks/",
+]
 
 # ----- Keresési Segédfüggvények -----
 
@@ -351,6 +372,16 @@ def _deduplicate_source_items(
 
 
 
+class NewsRelevanceSelection(BaseModel):
+    relevant_indices: list[int] = Field(
+        default_factory=list,
+        description=(
+            "Zero-based indices of the relevant articles "
+            "from the input list."
+        ),
+    )
+
+
 class GraphState(TypedDict, total=False):
     request: dict
     instrument: dict
@@ -385,14 +416,38 @@ async def collect_news(state: GraphState):
 
     search_tiers = _build_news_search_tiers(p, req)
 
+    # Legalább ennyi releváns hírt szeretnénk találni.
+    min_relevant_news = 5
+
+    # Az összes releváns találatot megőrizzük.
     items = []
 
-    # Tavily keresés: csak találat nélküli kör esetén bővítünk.
+    # A legtágabb keresési szint dátumát is nyilvántartjuk.
+    widest_days_searched = req.lookback_days
+
+    # Relevanciaszűrő LLM.
+    relevance_chain = llm.with_structured_output(
+        NewsRelevanceSelection
+    )
+
     for days, queries in search_tiers:
+
         if not queries:
             continue
 
-        start = (datetime.now(timezone.utc) - timedelta(days=days)).date().isoformat()
+        widest_days_searched = max(
+            widest_days_searched,
+            days,
+        )
+
+        start = (
+            datetime.now(timezone.utc)
+            - timedelta(days=days)
+        ).date().isoformat()
+
+        # --------------------------------------------------
+        # 1. Tavily keresés
+        # --------------------------------------------------
 
         batches = await asyncio.gather(
             *[
@@ -405,50 +460,199 @@ async def collect_news(state: GraphState):
             return_exceptions=True,
         )
 
-        tier_items = []
+        found_items = []
 
         for query, batch in zip(queries, batches):
+
             if isinstance(batch, Exception):
                 errors.append(
                     f"Tavily search error ({query}): {batch}"
                 )
-            else:
-                print(f"\nQUERY: {query}")
+                continue
 
-                for item in batch:
-                    print(
-                        f"TITLE: {item.title}\n"
-                        f"PUBLISHER: {item.publisher}\n"
-                        f"SCORE: {item.relevance}\n"
-                        f"URL: {item.url}\n"
-                    )
+            print(f"\nQUERY: {query}")
 
-                tier_items.extend(batch)
+            for item in batch:
+                print(
+                    f"TITLE: {item.title}\n"
+                    f"PUBLISHER: {item.publisher}\n"
+                    f"SCORE: {item.relevance}\n"
+                    f"URL: {item.url}\n"
+                )
 
-        tier_items = _deduplicate_source_items(tier_items)
+            found_items.extend(batch)
 
-        print(
-            f"News search: {days} days, "
-            f"{len(queries)} queries, "
-            f"{len(tier_items)} results"
+        # --------------------------------------------------
+        # 2. Duplikációk eltávolítása
+        # --------------------------------------------------
+
+        found_items = _deduplicate_source_items(
+            found_items
         )
 
-        if tier_items:
-            items = tier_items
+        # --------------------------------------------------
+        # 3. Domain, URL és tartalom alapú szűrés
+        # --------------------------------------------------
+
+        filtered_items = []
+
+        for item in found_items:
+
+            url = item.url or item.canonical_url or ""
+
+            parsed_url = urlsplit(url)
+
+            hostname = (
+                parsed_url.hostname or ""
+            ).lower()
+
+            path = parsed_url.path.lower()
+
+            # Domain kizárása.
+            if any(
+                hostname == domain
+                or hostname.endswith("." + domain)
+                for domain in EXCLUDED_DOMAINS
+            ):
+                continue
+
+            # Nem hír jellegű URL-ek kizárása.
+            if any(
+                pattern in path
+                for pattern in EXCLUDED_URL_PATTERNS
+            ):
+                continue
+
+            # Túl rövid tartalom kizárása.
+            content = "\n".join(
+                part
+                for part in (
+                    item.summary,
+                    item.text,
+                )
+                if part
+            ).strip()
+
+            if len(content) < 60:
+                continue
+
+            filtered_items.append(item)
+
+        print(
+            f"\nFiltered news: {len(filtered_items)} "
+            f"from {len(found_items)} results"
+        )
+
+        # --------------------------------------------------
+        # 4. LLM-alapú relevanciaértékelés
+        # --------------------------------------------------
+
+        if filtered_items:
+
+            candidates = []
+
+            for index, item in enumerate(filtered_items):
+
+                candidates.append(
+                    f"""
+                        ARTICLE INDEX: {index}
+
+                        Title: {item.title}
+                        Publisher: {item.publisher or "Unknown"}
+                        URL: {item.url or "Unavailable"}
+                        Published at: {item.published_at or "Unknown"}
+
+                        SUMMARY:
+                        {item.summary or "Not available"}
+
+                        ARTICLE TEXT:
+                        {(item.text or item.summary or "")[:6000]}
+                    """
+                )
+
+            prompt = load_prompt(
+                "news_relevance_filter.md",
+                instrument_name=p.canonical_name or req.identifier,
+                ticker=p.ticker or "",
+                isin=p.isin or "",
+                issuer=p.issuer or "",
+                articles="\n\n".join(candidates),
+            )
+
+            relevance_result = await relevance_chain.ainvoke([
+                SystemMessage(
+                    content=load_prompt("system.md")
+                ),
+                HumanMessage(content=prompt),
+            ])
+
+            # Érvényes indexek kiválasztása.
+            selected_indices = list(dict.fromkeys(
+                index
+                for index in relevance_result.relevant_indices
+                if 0 <= index < len(filtered_items)
+            ))
+
+            relevant_items = [
+                filtered_items[index]
+                for index in selected_indices
+            ]
+
+        else:
+            relevant_items = []
+
+        # --------------------------------------------------
+        # 5. Releváns találatok összevonása
+        # --------------------------------------------------
+
+        items = _deduplicate_source_items(
+            items + relevant_items
+        )
+
+        print(
+            f"Relevant news in this tier: "
+            f"{len(relevant_items)}"
+        )
+
+        print(
+            f"Total unique relevant news: "
+            f"{len(items)}"
+        )
+
+        # --------------------------------------------------
+        # 6. Megfelelő találatszám ellenőrzése
+        # --------------------------------------------------
+
+        if len(items) >= min_relevant_news:
+            print(
+                "Minimum relevant news count reached. "
+                "Stopping search."
+            )
             break
 
+        print(
+            "Not enough relevant news. "
+            "Expanding search to the next tier."
+        )
 
-    items = _deduplicate_source_items(items)
+    # --------------------------------------------------
+    # 7. Hírek végleges elemzése
+    # --------------------------------------------------
 
     if items:
-        chain = llm.with_structured_output(NewsAnalysis)
+
+        chain = llm.with_structured_output(
+            NewsAnalysis
+        )
 
         articles = []
 
         for index, item in enumerate(items, start=1):
+
             articles.append(
                 f"""
                     ARTICLE {index}
+
                     Title: {item.title}
                     Publisher: {item.publisher or "Unknown"}
                     URL: {item.url or item.canonical_url or "Unavailable"}
@@ -462,13 +666,23 @@ async def collect_news(state: GraphState):
                 """
             )
 
+        analysis_start = (
+            datetime.now(timezone.utc)
+            - timedelta(days=widest_days_searched)
+        ).date().isoformat()
 
         prompt = load_prompt(
             "news_analysis.md",
-            instrument_name=p.canonical_name or req.identifier,
-            ticker_or_isin=p.ticker or p.isin or req.identifier,
-            start_date=start,
-            end_date=datetime.now(timezone.utc).date().isoformat(),
+            instrument_name=(
+                p.canonical_name or req.identifier
+            ),
+            ticker_or_isin=(
+                p.ticker or p.isin or req.identifier
+            ),
+            start_date=analysis_start,
+            end_date=datetime.now(
+                timezone.utc
+            ).date().isoformat(),
             articles="\n".join(articles),
         )
 
@@ -482,16 +696,23 @@ async def collect_news(state: GraphState):
         analysis.news_items = items
 
     else:
+
         analysis = NewsAnalysis(
             limitations=[
-                "No search results; configure live provider adapters."
+                "No relevant news found in the searched sources.",
+                f"Search expanded up to {widest_days_searched} days.",
             ]
         )
 
-    
-
-    return {"source_items":[x.model_dump(mode="json") for x in items],
-            "news_analysis":analysis.model_dump(mode="json"),"errors":errors,"current_stage":"news_analyzed"}
+    return {
+        "source_items": [
+            item.model_dump(mode="json")
+            for item in items
+        ],
+        "news_analysis": analysis.model_dump(mode="json"),
+        "errors": errors,
+        "current_stage": "news_analyzed",
+    }
 
 
 
