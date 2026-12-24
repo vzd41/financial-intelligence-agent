@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-from typing import TypedDict
+from typing import TypedDict, Literal
 import asyncio
 from langgraph.graph import StateGraph, END
 
@@ -35,6 +35,7 @@ from pathlib import Path
 from langchain_core.messages import SystemMessage, HumanMessage
 
 from pydantic import BaseModel, Field
+
 
 
 finnhub = FinnhubFinanceProvider()
@@ -373,12 +374,12 @@ def _deduplicate_source_items(
 
 
 class NewsRelevanceSelection(BaseModel):
-    status: str = Field(
-        description=(
-            "Evaluation status: success, missing_input, "
-            "insufficient_information, or error."
-        )
-    )
+    status: Literal[
+        "success",
+        "missing_input",
+        "insufficient_information",
+        "error",
+    ]
 
     relevant_indices: list[int] = Field(
         default_factory=list,
@@ -568,12 +569,13 @@ async def collect_news(state: GraphState):
         # 4. LLM-alapú relevanciaértékelés
         # --------------------------------------------------
 
+        relevant_items = []
+
         if filtered_items:
 
             candidates = []
 
             for index, item in enumerate(filtered_items):
-
                 candidates.append(
                     f"""
                         ARTICLE INDEX: {index}
@@ -588,7 +590,7 @@ async def collect_news(state: GraphState):
 
                         ARTICLE TEXT:
                         {(item.text or item.summary or "")[:6000]}
-                    """
+                        """
                 )
 
             prompt = load_prompt(
@@ -600,10 +602,7 @@ async def collect_news(state: GraphState):
                 articles="\n\n".join(candidates),
             )
 
-
-
-
-
+            # Debug: a Gemini-nek küldött tényleges tartalom.
             print("\n" + "=" * 80)
             print("ARTICLES SENT TO GEMINI")
             print("=" * 80)
@@ -611,48 +610,98 @@ async def collect_news(state: GraphState):
             for index, item in enumerate(filtered_items):
                 print(f"\nARTICLE INDEX: {index}")
                 print(f"TITLE: {item.title}")
-                #print(f"PUBLISHER: {item.publisher}")
-                print(f"URL: {item.url}")
-                print(f"SUMMARY: {item.summary}")
-                #print(f"ARTICLE TEXT: {(item.text or item.summary or '')[:6000]}")
+                print(f"PUBLISHER: {item.publisher or 'Unknown'}")
+                print(f"URL: {item.url or 'Unavailable'}")
+                print(f"SUMMARY: {item.summary or 'Not available'}")
+                print(
+                    "ARTICLE TEXT: "
+                    f"{(item.text or item.summary or '')[:6000]}"
+                )
                 print("-" * 80)
 
-            print("\n" + "=" * 80)
-            print("GEMINI RELEVANCE FILTER STARTING")
-            print("=" * 80)
+            print("\nGEMINI RELEVANCE FILTER STARTING")
 
-            
-            relevance_result = await relevance_chain.ainvoke([
-                SystemMessage(
-                    content=load_prompt("system.md")
-                ),
-                HumanMessage(content=prompt),
-            ])
-            print("\nGEMINI RELEVANCE RESULT:")
-            print(relevance_result.model_dump_json(indent=2))
+            try:
+                relevance_result = await relevance_chain.ainvoke([
+                    SystemMessage(
+                        content=load_prompt("system.md")
+                    ),
+                    HumanMessage(content=prompt),
+                ])
 
-            if relevance_result.status != "success":
-                print(
-                    f"Relevance evaluation problem: "
-                    f"{relevance_result.message}"
+                print("\nGEMINI RELEVANCE RESULT:")
+                print(relevance_result.model_dump_json(indent=2))
+
+                # 1. Státusz ellenőrzése.
+                allowed_statuses = {
+                    "success",
+                    "missing_input",
+                    "insufficient_information",
+                    "error",
+                }
+
+                if relevance_result.status not in allowed_statuses:
+                    raise ValueError(
+                        f"Unknown relevance status: "
+                        f"{relevance_result.status}"
+                    )
+
+                if relevance_result.status != "success":
+                    raise ValueError(
+                        "Relevance evaluation unsuccessful: "
+                        f"{relevance_result.message}"
+                    )
+
+                # 2. A ténylegesen értékelt cikkek számának ellenőrzése.
+                if relevance_result.evaluated_articles != len(filtered_items):
+                    raise ValueError(
+                        "Relevance evaluation count mismatch: "
+                        f"expected {len(filtered_items)}, "
+                        f"received {relevance_result.evaluated_articles}"
+                    )
+
+                # 3. Indexek validálása.
+                selected_indices = list(
+                    dict.fromkeys(
+                        relevance_result.relevant_indices
+                    )
                 )
-                raise SystemExit("Relevance evaluation unsuccessful.")
 
+                invalid_indices = [
+                    index
+                    for index in selected_indices
+                    if (
+                        not isinstance(index, int)
+                        or isinstance(index, bool)
+                        or index < 0
+                        or index >= len(filtered_items)
+                    )
+                ]
 
-            # Érvényes indexek kiválasztása.
-            selected_indices = list(dict.fromkeys(
-                index
-                for index in relevance_result.relevant_indices
-                if 0 <= index < len(filtered_items)
-            ))
+                if invalid_indices:
+                    raise ValueError(
+                        "Invalid article indices returned by LLM: "
+                        f"{invalid_indices}"
+                    )
 
-            relevant_items = [
-                filtered_items[index]
-                for index in selected_indices
-            ]
+                # 4. Minden relevánsnak jelölt cikk kiválasztása.
+                relevant_items = [
+                    filtered_items[index]
+                    for index in selected_indices
+                ]
 
-        else:
-            relevant_items = []
+            except Exception as exc:
+                errors.append(
+                    f"News relevance evaluation error "
+                    f"(tier: {days} days): {exc}"
+                )
+
+                print(
+                    f"Relevance evaluation failed: {exc}"
+                )
+
+                # Sikertelen értékelés esetén nem fogadunk el cikket.
+                relevant_items = []
 
         # --------------------------------------------------
         # 5. Releváns találatok összevonása
