@@ -225,15 +225,19 @@ def _build_news_search_tiers(
     ]
 
 
-
 def _source_dedup_key(item: SourceItem) -> str:
-    """Stabil kulcs ugyanazon cikk különböző URL-változatainak felismerésére."""
+    """
+    Stabil kulcs ugyanazon cikk különböző URL-változatainak
+    felismerésére.
+
+    URL hiányában a cím és a kiadó együtt határozza meg
+    a cikk azonosságát.
+    """
     raw_url = item.canonical_url or item.url
 
     if raw_url:
         parts = urlsplit(raw_url.strip())
 
-        # Követő és kampányparaméterek eltávolítása.
         ignored_params = {
             "fbclid",
             "gclid",
@@ -241,16 +245,28 @@ def _source_dedup_key(item: SourceItem) -> str:
             "mc_eid",
         }
 
-        query = [
-            (key, value)
-            for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        query = sorted(
+            (
+                key,
+                value,
+            )
+            for key, value in parse_qsl(
+                parts.query,
+                keep_blank_values=True,
+            )
             if not key.lower().startswith("utm_")
             and key.lower() not in ignored_params
-        ]
+        )
+
+        hostname = (parts.hostname or "").lower()
+
+        # A www előtag nem jelent külön cikket.
+        if hostname.startswith("www."):
+            hostname = hostname[4:]
 
         normalized_url = urlunsplit((
             parts.scheme.lower(),
-            parts.netloc.lower(),
+            hostname,
             parts.path.rstrip("/"),
             urlencode(query, doseq=True),
             "",
@@ -258,8 +274,19 @@ def _source_dedup_key(item: SourceItem) -> str:
 
         return normalized_url.lower()
 
-    normalized_title = " ".join(item.title.casefold().split())
-    return f"title:{normalized_title}"
+    # URL nélküli cikkeknél cím + kiadó.
+    normalized_title = " ".join(
+        item.title.casefold().split()
+    )
+
+    normalized_publisher = " ".join(
+        (item.publisher or "unknown").casefold().split()
+    )
+
+    return (
+        f"title:{normalized_title}"
+        f"|publisher:{normalized_publisher}"
+    )
 
 
 def _merge_source_items(
@@ -372,36 +399,124 @@ def _deduplicate_source_items(
 
 
 
+async def _group_news_events(
+    items: list[SourceItem],
+    p: InstrumentProfile,
+    req: SecurityInput,
+) -> list[SourceItem]:
+    """
+    Az összegyűjtött releváns cikkeket események szerint
+    csoportosítja, a cikkek megtartásával.
 
-class NewsRelevanceSelection(BaseModel):
-    status: Literal[
-        "success",
-        "missing_input",
-        "insufficient_information",
-        "error",
-    ]
+    Minden bemeneti cikk pontosan egy event_group_id-t kap.
+    """
 
-    relevant_indices: list[int] = Field(
-        default_factory=list,
-        description=(
-            "Zero-based indices of all relevant articles. "
-            "Must be empty if evaluation was unsuccessful."
+    if not items:
+        return []
+
+    event_chain = llm.with_structured_output(
+        NewsEventDeduplication
+    )
+
+    candidates = []
+
+    for index, item in enumerate(items):
+        candidates.append(
+            f"""
+                ARTICLE INDEX: {index}
+
+                Title: {item.title}
+                Publisher: {item.publisher or "Unknown"}
+                URL: {item.url or item.canonical_url or "Unavailable"}
+                Published at: {item.published_at or "Unknown"}
+                Known event date: {item.event_date or "Unknown"}
+
+                SUMMARY:
+                {item.summary or "Not available"}
+
+                ARTICLE TEXT:
+                {(item.text or item.summary or "")[:6000]}
+                """
+        )
+
+    prompt = load_prompt(
+        "news_event_deduplication.md",
+        instrument_name=p.canonical_name or req.identifier,
+        ticker=p.ticker or "",
+        isin=p.isin or "",
+        issuer=p.issuer or "",
+        articles="\n\n".join(candidates),
+    )
+
+    result = await event_chain.ainvoke([
+        SystemMessage(
+            content=load_prompt("system.md")
         ),
-    )
+        HumanMessage(content=prompt),
+    ])
 
-    evaluated_articles: int = Field(
-        default=0,
-        ge=0,
-        description="Number of articles actually evaluated.",
-    )
+    if result.status != "success":
+        raise ValueError(
+            "Event grouping unsuccessful: "
+            f"{result.status} - {result.message}"
+        )
 
-    message: str = Field(
-        default="",
-        description=(
-            "Explanation of the evaluation result or "
-            "the problem encountered."
-        ),
-    )
+    # Ellenőrizzük, hogy minden cikk pontosan egyszer szerepel-e.
+    expected_indices = set(range(len(items)))
+    received_indices = []
+
+    event_ids = set()
+
+    for group in result.event_groups:
+
+        if not group.article_indices:
+            raise ValueError(
+                f"Empty event group: {group.event_id}"
+            )
+
+        if group.event_id in event_ids:
+            raise ValueError(
+                f"Duplicate event ID: {group.event_id}"
+            )
+
+        event_ids.add(group.event_id)
+
+        received_indices.extend(
+            group.article_indices
+        )
+
+    if len(received_indices) != len(set(received_indices)):
+        raise ValueError(
+            "An article was assigned to multiple event groups."
+        )
+
+    if set(received_indices) != expected_indices:
+        raise ValueError(
+            "Event grouping did not cover all articles exactly once. "
+            f"Expected: {sorted(expected_indices)}, "
+            f"received: {sorted(received_indices)}"
+        )
+
+    # Az event_group_id hozzárendelése az eredeti cikkekhez.
+    grouped_items = list(items)
+
+    for group in result.event_groups:
+        for index in group.article_indices:
+            grouped_items[index] = (
+                grouped_items[index].model_copy(
+                    update={
+                        "event_group_id": group.event_id,
+                        "event_date": (
+                            grouped_items[index].event_date
+                            or group.event_date
+                        ),
+                    }
+                )
+            )
+
+    return grouped_items
+
+
 
 
 class GraphState(TypedDict, total=False):
@@ -603,6 +718,7 @@ async def collect_news(state: GraphState):
             )
 
             # Debug: a Gemini-nek küldött tényleges tartalom.
+            """
             print("\n" + "=" * 80)
             print("ARTICLES SENT TO GEMINI")
             print("=" * 80)
@@ -618,7 +734,7 @@ async def collect_news(state: GraphState):
                     f"{(item.text or item.summary or '')[:6000]}"
                 )
                 print("-" * 80)
-
+            """
             print("\nGEMINI RELEVANCE FILTER STARTING")
 
             try:
@@ -630,7 +746,7 @@ async def collect_news(state: GraphState):
                 ])
 
                 print("\nGEMINI RELEVANCE RESULT:")
-                print(relevance_result.model_dump_json(indent=2))
+                #print(relevance_result.model_dump_json(indent=2))
 
                 # 1. Státusz ellenőrzése.
                 allowed_statuses = {
@@ -722,23 +838,64 @@ async def collect_news(state: GraphState):
         )
 
         # --------------------------------------------------
-        # 6. Megfelelő találatszám ellenőrzése
+        # 6. Eseményszintű csoportosítás
         # --------------------------------------------------
 
-        if len(items) >= min_relevant_news:
+        event_group_count = None
+
+        try:
+            items = await _group_news_events(
+                items,
+                p,
+                req,
+            )
+
+            event_group_count = len({
+                item.event_group_id
+                for item in items
+                if item.event_group_id
+            })
+
+        except Exception as exc:
+            errors.append(
+                f"News event grouping error "
+                f"(tier: {days} days): {exc}"
+            )
+
             print(
-                "Minimum relevant news count reached. "
+                f"Event grouping failed: {exc}"
+            )
+
+        # --------------------------------------------------
+        # 7. Egyedi események számának ellenőrzése
+        # --------------------------------------------------
+
+        print(
+            f"Total relevant articles: {len(items)}"
+        )
+
+        print(
+            f"Total unique events: "
+            f"{event_group_count if event_group_count is not None else 'unknown'}"
+        )
+
+        if (
+            event_group_count is not None
+            and event_group_count >= min_relevant_news
+        ):
+            print(
+                "Minimum unique event count reached. "
                 "Stopping search."
             )
             break
 
         print(
-            "Not enough relevant news. "
+            "Not enough verified unique events. "
             "Expanding search to the next tier."
         )
 
     # --------------------------------------------------
-    # 7. Hírek végleges elemzése
+    # 8. Hírek végleges elemzése
     # --------------------------------------------------
 
     if items:

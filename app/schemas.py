@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 from pydantic import BaseModel, Field, ConfigDict
 
 class AssetType(StrEnum):
@@ -91,8 +91,69 @@ class SourceItem(BaseModel):
     quality: SourceQuality = SourceQuality.E
     canonical_url: str | None = None
     original_source_id: str | None = None
-    duplicate_group_id: str | None = None
+    duplicate_group_id: str | None = None   # Ugyanannak a cikknek a másolatai
+    event_group_id: str | None = None       # Ugyanarról a konkrét eseményről szóló különböző cikkek
     metadata: dict[str,Any] = Field(default_factory=dict)
+
+
+class NewsEventGroup(BaseModel):
+    event_id: str = Field(
+        description="Unique identifier of the event group."
+    )
+
+    article_indices: list[int] = Field(
+        default_factory=list,
+        description=(
+            "Zero-based indices of all articles "
+            "belonging to this event."
+        ),
+    )
+
+    event_title: str = Field(
+        description=(
+            "Short, factual description of the specific event."
+        )
+    )
+
+    event_date: str | None = Field(
+        default=None,
+        description=(
+            "Date of the underlying event in ISO format, "
+            "if available."
+        ),
+    )
+
+    explanation: str = Field(
+        description=(
+            "Brief explanation of why these articles "
+            "describe the same event."
+        )
+    )
+
+
+class NewsEventDeduplication(BaseModel):
+    status: Literal[
+        "success",
+        "insufficient_information",
+        "error",
+    ]
+
+    event_groups: list[NewsEventGroup] = Field(
+        default_factory=list,
+        description=(
+            "Groups of articles describing the same "
+            "underlying events."
+        ),
+    )
+
+    message: str = Field(
+        default="",
+        description=(
+            "Explanation of the result or any problem "
+            "encountered during event grouping."
+        ),
+    )
+
 
 class NarrativeTheme(BaseModel):
     theme: str
@@ -113,6 +174,38 @@ class NewsAnalysis(BaseModel):
     key_disagreements: list[str] = Field(default_factory=list)
     news_items: list[SourceItem] = Field(default_factory=list)
     limitations: list[str] = Field(default_factory=list)
+
+
+class NewsRelevanceSelection(BaseModel):
+    status: Literal[
+        "success",
+        "missing_input",
+        "insufficient_information",
+        "error",
+    ]
+
+    relevant_indices: list[int] = Field(
+        default_factory=list,
+        description=(
+            "Zero-based indices of all relevant articles. "
+            "Must be empty if evaluation was unsuccessful."
+        ),
+    )
+
+    evaluated_articles: int = Field(
+        default=0,
+        ge=0,
+        description="Number of articles actually evaluated.",
+    )
+
+    message: str = Field(
+        default="",
+        description=(
+            "Explanation of the evaluation result or "
+            "the problem encountered."
+        ),
+    )
+
 
 class Hypothesis(BaseModel):
     id: str
