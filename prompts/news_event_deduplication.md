@@ -74,7 +74,7 @@ For each event group:
 - Assign a unique event_id within this response.
 - Use a short, descriptive event_title.
 - Include all zero-based article indices belonging to the event.
-- Provide event_date in ISO format (YYYY-MM-DD) when it is supported by the articles.
+- Provide event_date in ISO 8601 format (YYYY-MM-DDThh:mm:ssZ) when it is supported by the articles.
 - Otherwise, set event_date to null.
 - Explain briefly why the articles describe the same event.
 

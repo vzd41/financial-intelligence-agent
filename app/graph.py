@@ -510,6 +510,11 @@ async def _group_news_events(
                             grouped_items[index].event_date
                             or group.event_date
                         ),
+                         "metadata": {
+                            **grouped_items[index].metadata,
+                            "event_title": group.event_title,
+                            "event_explanation": group.explanation,
+                        },
                     }
                 )
             )

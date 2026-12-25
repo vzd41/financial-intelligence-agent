@@ -115,10 +115,10 @@ class NewsEventGroup(BaseModel):
         )
     )
 
-    event_date: str | None = Field(
+    event_date: datetime | None = Field(
         default=None,
         description=(
-            "Date of the underlying event in ISO format, "
+            "Date of the underlying event, "
             "if available."
         ),
     )
