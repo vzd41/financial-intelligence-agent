@@ -398,6 +398,38 @@ def _deduplicate_source_items(
     return list(deduplicated.values())
 
 
+def _compact_article(
+    item: SourceItem,
+    index: int,
+    *,
+    summary_limit: int = 1200,
+) -> str:
+    """
+    Rövid reprezentáció LLM-hívásokhoz.
+    A teljes SourceItem.text változatlanul megmarad.
+    """
+
+    summary = (
+        item.summary
+        or item.text
+        or "Not available"
+    )
+
+    summary = " ".join(summary.split())
+
+    if len(summary) > summary_limit:
+        summary = summary[:summary_limit].rsplit(" ", 1)[0] + "..."
+
+    return f"""
+            ARTICLE INDEX: {index}
+            Title: {item.title}
+            Publisher: {item.publisher or "Unknown"}
+            URL: {item.url or item.canonical_url or "Unavailable"}
+            Published at: {item.published_at or "Unknown"}
+            Known event date: {item.event_date or "Unknown"}
+            Summary: {summary}
+        """
+
 
 async def _group_news_events(
     items: list[SourceItem],
@@ -420,9 +452,11 @@ async def _group_news_events(
 
     candidates = []
 
+    """
+    # Hosszabb, részletes cikkleírásokat készít a Gemini promptjához.
     for index, item in enumerate(items):
         candidates.append(
-            f"""
+            f'''
                 ARTICLE INDEX: {index}
 
                 Title: {item.title}
@@ -436,8 +470,14 @@ async def _group_news_events(
 
                 ARTICLE TEXT:
                 {(item.text or item.summary or "")[:6000]}
-                """
+                '''
         )
+    """
+    # Compact articles
+    candidates = [
+        _compact_article(item, index, summary_limit=800)
+        for index, item in enumerate(items)
+    ]
 
     prompt = load_prompt(
         "news_event_deduplication.md",
@@ -522,6 +562,71 @@ async def _group_news_events(
     return grouped_items
 
 
+def _build_event_evidence(
+    items: list[SourceItem],
+) -> str:
+    """
+    Eseményenként rendezi a cikkeket.
+    Minden cikket és forrást megőriz, de csak rövid
+    összefoglalót küld a végső elemzésnek.
+    """
+
+    groups = {}
+
+    for item in items:
+        event_id = item.event_group_id or item.id
+        groups.setdefault(event_id, []).append(item)
+
+    output = []
+
+    for event_id, event_items in groups.items():
+        first = event_items[0]
+
+        event_title = first.metadata.get(
+            "event_title",
+            first.title,
+        )
+
+        event_date = (
+            first.event_date
+            or first.published_at
+            or "Unknown"
+        )
+
+        output.append(
+            f"""
+                EVENT ID: {event_id}
+                Event: {event_title}
+                Event date: {event_date}
+                Number of articles: {len(event_items)}
+
+                SOURCES:
+            """
+        )
+
+        for item in event_items:
+            summary = (
+                item.summary
+                or item.text
+                or "Not available"
+            )
+
+            summary = " ".join(summary.split())
+
+            if len(summary) > 1000:
+                summary = summary[:1000].rsplit(" ", 1)[0] + "..."
+
+            output.append(
+                f"""
+                    Title: {item.title}
+                    Publisher: {item.publisher or "Unknown"}
+                    URL: {item.url or item.canonical_url or "Unavailable"}
+                    Published at: {item.published_at or "Unknown"}
+                    Summary: {summary}
+                """
+            )
+
+    return "\n".join(output)
 
 
 class GraphState(TypedDict, total=False):
@@ -695,23 +800,35 @@ async def collect_news(state: GraphState):
 
             candidates = []
 
+            """
+            # Hosszabb, részletes cikkleírásokat készít a Gemini promptjához.
             for index, item in enumerate(filtered_items):
                 candidates.append(
-                    f"""
+                    f'''
                         ARTICLE INDEX: {index}
 
                         Title: {item.title}
                         Publisher: {item.publisher or "Unknown"}
-                        URL: {item.url or "Unavailable"}
+                        Source type: {item.source_type}
+                        URL: {item.url or item.canonical_url or "Unavailable"}
                         Published at: {item.published_at or "Unknown"}
+                        Known event date: {item.event_date or "Unknown"}
+                        Search relevance score: {item.relevance}
 
                         SUMMARY:
                         {item.summary or "Not available"}
 
                         ARTICLE TEXT:
                         {(item.text or item.summary or "")[:6000]}
-                        """
+                    '''
                 )
+            """
+            
+            # Compact articles
+            candidates = [
+                _compact_article(item, index, summary_limit=1200)
+                for index, item in enumerate(filtered_items)
+            ]
 
             prompt = load_prompt(
                 "news_relevance_filter.md",
@@ -751,7 +868,7 @@ async def collect_news(state: GraphState):
                 ])
 
                 print("\nGEMINI RELEVANCE RESULT:")
-                #print(relevance_result.model_dump_json(indent=2))
+                print(relevance_result.model_dump_json(indent=2))
 
                 # 1. Státusz ellenőrzése.
                 allowed_statuses = {
@@ -782,12 +899,15 @@ async def collect_news(state: GraphState):
                     )
 
                 # 3. Indexek validálása.
-                selected_indices = list(
-                    dict.fromkeys(
-                        relevance_result.relevant_indices
-                    )
-                )
+                selected_indices = relevance_result.relevant_indices
 
+                # Duplikált indexek ellenőrzése.
+                if len(selected_indices) != len(set(selected_indices)):
+                    raise ValueError(
+                        "Duplicate article indices returned by LLM."
+                    )
+
+                # Típus és tartomány ellenőrzése.
                 invalid_indices = [
                     index
                     for index in selected_indices
@@ -823,6 +943,19 @@ async def collect_news(state: GraphState):
 
                 # Sikertelen értékelés esetén nem fogadunk el cikket.
                 relevant_items = []
+
+            print("\nSELECTED RELEVANT ARTICLES:")
+
+            for index in selected_indices:
+                item = filtered_items[index]
+
+                print(
+                    f"INDEX: {index}\n"
+                    f"TITLE: {item.title}\n"
+                    f"PUBLISHER: {item.publisher}\n"
+                    f"URL: {item.url or item.canonical_url}\n"
+                    f"{'-' * 80}"
+                )
 
         # --------------------------------------------------
         # 5. Releváns találatok összevonása
@@ -909,12 +1042,14 @@ async def collect_news(state: GraphState):
             NewsAnalysis
         )
 
+        """
+        # Hosszabb, részletes cikkleírásokat készít a Gemini promptjához.
         articles = []
 
         for index, item in enumerate(items, start=1):
 
             articles.append(
-                f"""
+                f'''
                     ARTICLE {index}
 
                     Title: {item.title}
@@ -927,8 +1062,12 @@ async def collect_news(state: GraphState):
 
                     FULL ARTICLE TEXT:
                     {item.text or "Not available"}
-                """
+                '''
             )
+        """
+
+        # Események szerinti rövid összefoglalók küldése
+        articles = _build_event_evidence(items)
 
         analysis_start = (
             datetime.now(timezone.utc)
@@ -937,16 +1076,10 @@ async def collect_news(state: GraphState):
 
         prompt = load_prompt(
             "news_analysis.md",
-            instrument_name=(
-                p.canonical_name or req.identifier
-            ),
-            ticker_or_isin=(
-                p.ticker or p.isin or req.identifier
-            ),
+            instrument_name=(p.canonical_name or req.identifier),
+            ticker_or_isin=(p.ticker or p.isin or req.identifier),
             start_date=analysis_start,
-            end_date=datetime.now(
-                timezone.utc
-            ).date().isoformat(),
+            end_date=datetime.now(timezone.utc).date().isoformat(),
             articles="\n".join(articles),
         )
 

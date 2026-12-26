@@ -15,7 +15,7 @@ class TavilySearchProvider:
         self,
         api_key: str | None = None,
         *,
-        max_results: int = 8,
+        max_results: int = 5,
         search_depth: str = "advanced",
         topic: str = "news",
     ):
