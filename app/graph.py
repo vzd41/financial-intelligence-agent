@@ -47,6 +47,7 @@ search = TavilySearchProvider()
 social = DemoSocialProvider()
 
 #llm = ChatOpenAI(model=settings.openai_model, api_key=settings.openai_api_key, temperature=0)
+print("\n\n========GOOGLE MODEL========\n", settings.google_model, '\n============================\n')
 llm = ChatGoogleGenerativeAI(model=settings.google_model, api_key=settings.google_api_key, temperature=0)
 
 
@@ -664,7 +665,7 @@ async def collect_news(state: GraphState):
     search_tiers = _build_news_search_tiers(p, req)
 
     # Legalább ennyi releváns hírt szeretnénk találni.
-    min_relevant_news = 5
+    min_relevant_events = 2
 
     # Az összes releváns találatot megőrizzük.
     items = []
@@ -1019,7 +1020,7 @@ async def collect_news(state: GraphState):
 
         if (
             event_group_count is not None
-            and event_group_count >= min_relevant_news
+            and event_group_count >= min_relevant_events
         ):
             print(
                 "Minimum unique event count reached. "
