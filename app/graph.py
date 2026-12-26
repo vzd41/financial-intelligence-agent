@@ -1042,7 +1042,7 @@ async def collect_news(state: GraphState):
             NewsAnalysis
         )
 
-        """
+        
         # Hosszabb, részletes cikkleírásokat készít a Gemini promptjához.
         articles = []
 
@@ -1064,10 +1064,10 @@ async def collect_news(state: GraphState):
                     {item.text or "Not available"}
                 '''
             )
-        """
+        
 
         # Események szerinti rövid összefoglalók küldése
-        articles = _build_event_evidence(items)
+        #articles = _build_event_evidence(items)
 
         analysis_start = (
             datetime.now(timezone.utc)
