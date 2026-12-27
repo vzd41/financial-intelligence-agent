@@ -86,10 +86,6 @@ class TavilySearchProvider:
         summary = result.get("content") or None
         full_text = result.get("raw_content") or None
 
-        # Encoding diagnostic: ASCII-safe representation.
-        print("TAVILY SUMMARY ASCII:", ascii((summary or "")[:500]))
-        print("TAVILY RAW CONTENT ASCII:", ascii((full_text or "")[:1000]))
-
         score = result.get("score")
 
         try:

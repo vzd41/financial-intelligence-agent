@@ -816,7 +816,7 @@ async def collect_news(state: GraphState):
     search_tiers = _build_news_search_tiers(p, req)
 
     # Legalább ennyi releváns hírt szeretnénk találni.
-    min_relevant_events = 2
+    min_relevant_events = 1
 
     # Az összes releváns találatot megőrizzük.
     items = []
