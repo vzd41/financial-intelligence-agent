@@ -65,6 +65,11 @@ async def test_collect_news_live_end_to_end():
 
     result = await graph.collect_news(state)
 
+    # Encoding diagnostic: inspect the final SourceItem text.
+    for index, item in enumerate(result["source_items"]):
+        print(f"\nSOURCE ITEM {index} - {item['title']}")
+        print("TEXT ASCII:", ascii((item.get("text") or "")[:1000]))
+
     # --------------------------------------------------
     # 4. Alapvető workflow ellenőrzések
     # --------------------------------------------------
