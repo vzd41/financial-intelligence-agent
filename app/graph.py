@@ -563,6 +563,157 @@ async def _group_news_events(
     return grouped_items
 
 
+async def _group_news_events_incrementally(
+    items: list[SourceItem],
+    new_items: list[SourceItem],
+    p: InstrumentProfile,
+    req: SecurityInput,
+) -> list[SourceItem]:
+    """
+        A függvény a korábban már csoportosított események reprezentánsait 
+        (nem az összes korábbi cikket, csak eseményenként egyet) és az új cikkeket kapja meg.
+    """
+
+    if not new_items:
+        return items
+
+    # --------------------------------------------------
+    # 1. A már meglévő eseménycsoportok összegyűjtése
+    # --------------------------------------------------
+
+    # Minden korábbi eseményhez eltároljuk,
+    # hogy az items listában mely cikkek tartoznak hozzá.
+    existing_groups = {}
+
+    for index, item in enumerate(items):
+        event_id = item.event_group_id or item.id
+        existing_groups.setdefault(event_id, []).append(index)
+
+    # --------------------------------------------------
+    # 2. Egy reprezentatív cikk kiválasztása eseményenként
+    # --------------------------------------------------
+
+    representatives = []
+    representative_groups = []
+
+    for event_id, member_indices in existing_groups.items():
+
+        # A legtöbb szöveges információt tartalmazó cikket
+        # választjuk reprezentánsnak.
+        representative_index = max(
+            member_indices,
+            key=lambda i: len(
+                items[i].text or items[i].summary or ""
+            ),
+        )
+
+        representatives.append(items[representative_index])
+
+        # Megőrizzük, hogy az adott reprezentáns
+        # az eredeti items lista mely cikkeihez tartozik.
+        representative_groups.append(member_indices)
+
+    # --------------------------------------------------
+    # 3. Az LLM bemenetének összeállítása
+    # --------------------------------------------------
+
+    # Nem küldjük el újra az összes korábbi cikket.
+    # Eseményenként csak egy reprezentatív cikket küldünk,
+    # majd hozzáfűzzük az új keresési kör releváns cikkeit.
+    candidates = representatives + new_items
+
+    # A meglévő eseménycsoportosító függvény végzi
+    # a tényleges eseménybesorolást.
+    grouped_candidates = await _group_news_events(
+        candidates,
+        p,
+        req,
+    )
+
+    # --------------------------------------------------
+    # 4. A korábbi cikkek eseményazonosítóinak frissítése
+    # --------------------------------------------------
+
+    # Az eredeti cikklistáról másolatot készítünk.
+    # Így az eredeti SourceItem objektumokat nem módosítjuk.
+    updated_items = list(items)
+
+    for index, member_indices in enumerate(representative_groups):
+
+        # Az LLM által újracsoportosított reprezentatív cikk.
+        representative = grouped_candidates[index]
+
+        # A reprezentánshoz tartozó ÖSSZES korábbi cikket
+        # ugyanahhoz az új eseménycsoporthoz rendeljük.
+        #
+        # Például:
+        # - az eredeti 0. és 1. cikk event_A csoportban volt;
+        # - az LLM az eseményt most event_X azonosítóval
+        #   jelölte meg;
+        # - ezért mindkét korábbi cikk event_group_id értékét
+        #   event_X-re kell frissíteni.
+        #
+        # Erre azért van szükség, mert az LLM csak a
+        # reprezentatív cikket látta, az esemény többi
+        # korábbi cikkét nem.
+        #
+        # Ha ezt nem tennénk meg, ugyanaz az esemény
+        # több különböző azonosítóval szerepelne, és a
+        # rendszer tévesen több eseménynek számolhatná.
+
+        for member_index in member_indices:
+
+            updated_items[member_index] = (
+                updated_items[member_index].model_copy(
+                    update={
+
+                        # Az új eseményazonosítót minden
+                        # korábbi cikk megkapja.
+                        "event_group_id": representative.event_group_id,
+
+                        # A korábbi cikk saját eseménydátumát
+                        # megtartjuk, ha rendelkezésre áll.
+                        # Ha nincs, átvesszük a reprezentánsét.
+                        "event_date": (
+                            updated_items[member_index].event_date
+                            or representative.event_date
+                        ),
+
+                        # Megőrizzük a korábbi metadata mezőket,
+                        # de az esemény címét és magyarázatát
+                        # frissítjük az LLM új eredménye alapján.
+                        "metadata": {
+                            **updated_items[member_index].metadata,
+                            **{
+                                key: representative.metadata[key]
+                                for key in (
+                                    "event_title",
+                                    "event_explanation",
+                                )
+                                if key in representative.metadata
+                            },
+                        },
+                    }
+                )
+            )
+
+    # --------------------------------------------------
+    # 5. Az új cikkek hozzáadása
+    # --------------------------------------------------
+
+    # A grouped_candidates lista első elemei a korábbi
+    # események reprezentánsai, ezeket már feldolgoztuk.
+    #
+    # A lista további elemei az új keresési kör cikkei.
+    # Ezeket hozzáadjuk a korábbi cikkekhez, immár
+    # az LLM által meghatározott event_group_id értékkel.
+    updated_items.extend(
+        grouped_candidates[len(representatives):]
+    )
+
+    return updated_items
+
+
 def _build_event_evidence(
     items: list[SourceItem],
 ) -> str:
@@ -959,32 +1110,30 @@ async def collect_news(state: GraphState):
                 )
 
         # --------------------------------------------------
-        # 5. Releváns találatok összevonása
+        # 5. Új releváns cikkek elkülönítése
         # --------------------------------------------------
 
-        items = _deduplicate_source_items(
-            items + relevant_items
-        )
+        existing_keys = {
+            _source_dedup_key(item)
+            for item in items
+        }
 
-        print(
-            f"Relevant news in this tier: "
-            f"{len(relevant_items)}"
-        )
-
-        print(
-            f"Total unique relevant news: "
-            f"{len(items)}"
-        )
+        new_items = [
+            item
+            for item in relevant_items
+            if _source_dedup_key(item) not in existing_keys
+        ]
 
         # --------------------------------------------------
-        # 6. Eseményszintű csoportosítás
+        # 6. Eseményszintű inkrementális csoportosítás
         # --------------------------------------------------
 
         event_group_count = None
 
         try:
-            items = await _group_news_events(
+            items = await _group_news_events_incrementally(
                 items,
+                new_items,
                 p,
                 req,
             )
@@ -1032,6 +1181,7 @@ async def collect_news(state: GraphState):
             "Not enough verified unique events. "
             "Expanding search to the next tier."
         )
+
 
     # --------------------------------------------------
     # 8. Hírek végleges elemzése
