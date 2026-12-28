@@ -869,6 +869,36 @@ def _compact_article(
         """
 
 
+def _assign_singleton_event(
+    item: SourceItem,
+    *,
+    explanation: str,
+) -> SourceItem:
+    """
+    Megőrzi a cikket önálló eseményként, ha az LLM
+    nem tudta megbízhatóan besorolni.
+    """
+
+    metadata = dict(item.metadata)
+
+    metadata.setdefault(
+        "event_title",
+        item.title,
+    )
+
+    metadata["event_explanation"] = explanation
+
+    return item.model_copy(
+        update={
+            "event_group_id": (
+                item.event_group_id
+                or f"singleton_{item.id}"
+            ),
+            "metadata": metadata,
+        }
+    )
+
+
 async def _group_news_events(
     items: list[SourceItem],
     p: InstrumentProfile,
@@ -939,17 +969,28 @@ async def _group_news_events(
             f"{result.status} - {result.message}"
         )
 
-    # Ellenőrizzük, hogy minden cikk pontosan egyszer szerepel-e.
+    # --------------------------------------------------
+    # 1. Az LLM által visszaadott indexek validálása
+    # --------------------------------------------------
+
     expected_indices = set(range(len(items)))
     received_indices = []
-
     event_ids = set()
 
     for group in result.event_groups:
 
+        # Üres csoportot figyelmen kívül hagyunk.
+        # Az esetleg kimaradó cikkeket később külön kezeljük.
         if not group.article_indices:
+            print(
+                f"Ignoring empty event group: {group.event_id}"
+            )
+            continue
+
+        # Az eseményazonosító nem lehet üres vagy ismétlődő.
+        if not group.event_id or not group.event_id.strip():
             raise ValueError(
-                f"Empty event group: {group.event_id}"
+                "Empty event group ID returned by LLM."
             )
 
         if group.event_id in event_ids:
@@ -959,27 +1000,60 @@ async def _group_news_events(
 
         event_ids.add(group.event_id)
 
+        # Érvénytelen vagy tartományon kívüli indexek ellenőrzése.
+        invalid_indices = [
+            index
+            for index in group.article_indices
+            if (
+                type(index) is not int
+                or index < 0
+                or index >= len(items)
+            )
+        ]
+
+        if invalid_indices:
+            raise ValueError(
+                "Invalid article indices returned by LLM: "
+                f"{invalid_indices}"
+            )
+
         received_indices.extend(
             group.article_indices
         )
 
+    # Egy cikk sem szerepelhet több eseménycsoportban.
     if len(received_indices) != len(set(received_indices)):
         raise ValueError(
             "An article was assigned to multiple event groups."
         )
 
-    if set(received_indices) != expected_indices:
-        raise ValueError(
-            "Event grouping did not cover all articles exactly once. "
-            f"Expected: {sorted(expected_indices)}, "
-            f"received: {sorted(received_indices)}"
+    # --------------------------------------------------
+    # 2. A kihagyott cikkek azonosítása
+    # --------------------------------------------------
+
+    missing_indices = sorted(
+        expected_indices - set(received_indices)
+    )
+
+    if missing_indices:
+        print(
+            f"Event grouping omitted {len(missing_indices)} "
+            "article(s). Preserving them as singleton events."
         )
 
-    # Az event_group_id hozzárendelése az eredeti cikkekhez.
+    # --------------------------------------------------
+    # 3. Az eseményazonosítók hozzárendelése
+    # --------------------------------------------------
+
     grouped_items = list(items)
 
     for group in result.event_groups:
+
+        if not group.article_indices:
+            continue
+
         for index in group.article_indices:
+
             grouped_items[index] = (
                 grouped_items[index].model_copy(
                     update={
@@ -988,7 +1062,7 @@ async def _group_news_events(
                             grouped_items[index].event_date
                             or group.event_date
                         ),
-                         "metadata": {
+                        "metadata": {
                             **grouped_items[index].metadata,
                             "event_title": group.event_title,
                             "event_explanation": group.explanation,
@@ -996,6 +1070,21 @@ async def _group_news_events(
                     }
                 )
             )
+
+    # --------------------------------------------------
+    # 4. A kihagyott cikkek megőrzése
+    # --------------------------------------------------
+
+    for index in missing_indices:
+
+        grouped_items[index] = _assign_singleton_event(
+            grouped_items[index],
+            explanation=(
+                "The event-grouping model did not assign this "
+                "article to a group. It was preserved as a "
+                "standalone article."
+            ),
+        )
 
     return grouped_items
 
@@ -1661,6 +1750,7 @@ async def collect_news(state: GraphState):
                 if item.event_group_id
             })
 
+
         except Exception as exc:
             errors.append(
                 f"News event grouping error "
@@ -1669,6 +1759,41 @@ async def collect_news(state: GraphState):
 
             print(
                 f"Event grouping failed: {exc}"
+            )
+
+            # --------------------------------------------------
+            # Fallback: az új releváns cikkek megőrzése
+            # --------------------------------------------------
+
+            # Ha az eseménycsoportosítás teljesen sikertelen,
+            # az új releváns cikkeket különálló eseményként
+            # megtartjuk.
+            #
+            # A korábban összegyűjtött items elemeket nem dobjuk el.
+
+            for item in new_items:
+                items.append(
+                    _assign_singleton_event(
+                        item,
+                        explanation=(
+                            "Event grouping failed. "
+                            "The article was preserved as "
+                            "a standalone item."
+                        ),
+                    )
+                )
+
+            # A fallback után is kiszámítjuk az események számát,
+            # hogy a keresési ciklus helyesen tudjon továbbhaladni.
+            event_group_count = len({
+                item.event_group_id
+                for item in items
+                if item.event_group_id
+            })
+
+            print(
+                f"Fallback preserved {len(new_items)} "
+                "new article(s) as standalone events."
             )
 
         # --------------------------------------------------
