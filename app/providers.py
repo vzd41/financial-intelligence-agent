@@ -1,4 +1,7 @@
 import asyncio
+from datetime import date
+from dataclasses import dataclass
+from typing import Protocol
 
 from app.provider_adapters.finance_adapters.finnhub_finance_provider import FinnhubFinanceProvider
 from app.provider_adapters.finance_adapters.yahoo_finance_provider import YahooFinanceProvider
@@ -13,6 +16,8 @@ from app.schemas import (
     AssetType,
     IdentityStatus,
 )
+
+
 
 class SearchProvider(Protocol):
     async def search(self, query: str, *, start_date: str | None = None,
@@ -431,4 +436,76 @@ class PriorityFinanceProvider:
                 or instrument.input_identifier
             ),
             **updates,
+        )
+
+
+
+class NewsProvider(Protocol):
+    async def get_news(
+        self,
+        instrument: InstrumentProfile,
+        *,
+        start_date: date,
+        end_date: date,
+    ) -> list[SourceItem]: ...
+
+
+@dataclass
+class NewsFetchResult:
+    items: list[SourceItem]
+    errors: list[str]
+
+
+class CombinedNewsProvider:
+    """Yahoo és Finnhub hírek egyesítése."""
+
+    def __init__(
+        self,
+        yahoo: NewsProvider,
+        finnhub: NewsProvider,
+    ):
+        self.yahoo = yahoo
+        self.finnhub = finnhub
+
+    async def get_news(
+        self,
+        instrument: InstrumentProfile,
+        *,
+        start_date: date,
+        end_date: date,
+    ) -> NewsFetchResult:
+
+        providers = [
+            ("Yahoo", self.yahoo),
+            ("Finnhub", self.finnhub),
+        ]
+
+        results = await asyncio.gather(
+            *[
+                provider.get_news(
+                    instrument,
+                    start_date=start_date,
+                    end_date=end_date,
+                )
+                for _, provider in providers
+            ],
+            return_exceptions=True,
+        )
+
+        items = []
+        errors = []
+
+        for (name, _), result in zip(providers, results):
+
+            if isinstance(result, Exception):
+                errors.append(
+                    f"{name} news provider error: {result}"
+                )
+                continue
+
+            items.extend(result)
+
+        return NewsFetchResult(
+            items=items,
+            errors=errors,
         )

@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from typing import TypedDict, Literal
 import asyncio
@@ -22,9 +22,18 @@ from app.provider_adapters.search_adapters.tavily_search_provider import (
     TavilySearchProvider,
 )
 
+from app.provider_adapters.news_adapters.finnhub_news_provider import (
+    FinnhubNewsProvider,
+)
+
+from app.provider_adapters.news_adapters.yahoo_news_provider import (
+    YahooNewsProvider,
+)
+
 
 from app.providers import (
     PriorityFinanceProvider,
+    CombinedNewsProvider,
     DemoSocialProvider,
 )
 
@@ -44,6 +53,17 @@ yahoo = YahooFinanceProvider()
 finance = PriorityFinanceProvider([yahoo, finnhub])
 search = TavilySearchProvider()
 #extract = TavilyExtractProvider()
+
+news_provider = CombinedNewsProvider(
+    yahoo=YahooNewsProvider(
+        max_results=100,
+    ),
+    finnhub=FinnhubNewsProvider(
+        sdk=finnhub.sdk,
+    ),
+)
+
+
 social = DemoSocialProvider()
 
 #llm = ChatOpenAI(model=settings.openai_model, api_key=settings.openai_api_key, temperature=0)
@@ -86,7 +106,6 @@ EXCLUDED_DOMAINS = [
     "tradingview.com",
     "finviz.com",
     "macrotrends.net",
-    #"yahoo.com",
 ]
 
 EXCLUDED_URL_PATTERNS = [
@@ -831,35 +850,59 @@ async def collect_news(state: GraphState):
 
     for days, queries in search_tiers:
 
-        if not queries:
-            continue
-
         widest_days_searched = max(
             widest_days_searched,
             days,
         )
 
-        start = (
+        # start_date és end_date a Yahoo és Finnhub számára date objektum;
+        # start a Tavily számára ISO dátumszöveg.
+        start_date = (
             datetime.now(timezone.utc)
             - timedelta(days=days)
-        ).date().isoformat()
+        ).date()
+
+        end_date = datetime.now(timezone.utc).date()
+
+        start = start_date.isoformat()
+
 
         # --------------------------------------------------
-        # 1. Tavily keresés
+        # 1. Yahoo + Finnhub hírek
         # --------------------------------------------------
 
-        batches = await asyncio.gather(
-            *[
-                search.search(
-                    query,
-                    start_date=start,
-                )
-                for query in queries
-            ],
-            return_exceptions=True,
+        news_result = await news_provider.get_news(
+            p,
+            start_date=start_date,
+            end_date=end_date,
         )
 
-        found_items = []
+        found_items = list(news_result.items)
+
+        errors.extend(news_result.errors)
+
+        print(
+            f"\nYahoo + Finnhub news: {len(found_items)}"
+        )
+
+
+        # --------------------------------------------------
+        # 2. Tavily keresés
+        # --------------------------------------------------
+
+        batches = []
+
+        if queries:
+            batches = await asyncio.gather(
+                *[
+                    search.search(
+                        query,
+                        start_date=start,
+                    )
+                    for query in queries
+                ],
+                return_exceptions=True,
+            )
 
         for query, batch in zip(queries, batches):
 
@@ -881,16 +924,18 @@ async def collect_news(state: GraphState):
 
             found_items.extend(batch)
 
+
         # --------------------------------------------------
-        # 2. Duplikációk eltávolítása
+        # 3. Deduplikáció
         # --------------------------------------------------
 
         found_items = _deduplicate_source_items(
             found_items
         )
 
+
         # --------------------------------------------------
-        # 3. Domain, URL és tartalom alapú szűrés
+        # 4. Domain, URL és tartalom alapú szűrés
         # --------------------------------------------------
 
         filtered_items = []
@@ -943,10 +988,11 @@ async def collect_news(state: GraphState):
         )
 
         # --------------------------------------------------
-        # 4. LLM-alapú relevanciaértékelés
+        # 5. LLM-alapú relevanciaértékelés
         # --------------------------------------------------
 
         relevant_items = []
+        selected_indices = []
 
         if filtered_items:
 
@@ -1095,6 +1141,7 @@ async def collect_news(state: GraphState):
 
                 # Sikertelen értékelés esetén nem fogadunk el cikket.
                 relevant_items = []
+                selected_indices = []
 
             print("\nSELECTED RELEVANT ARTICLES:")
 
@@ -1110,22 +1157,39 @@ async def collect_news(state: GraphState):
                 )
 
         # --------------------------------------------------
-        # 5. Új releváns cikkek elkülönítése
+        # 6. Korábbi cikkek frissítése és új cikkek elkülönítése
         # --------------------------------------------------
 
-        existing_keys = {
-            _source_dedup_key(item)
-            for item in items
+        existing_positions = {
+            _source_dedup_key(item): index
+            for index, item in enumerate(items)
         }
 
-        new_items = [
-            item
-            for item in relevant_items
-            if _source_dedup_key(item) not in existing_keys
-        ]
+        new_items = []
+
+        for item in relevant_items:
+
+            key = _source_dedup_key(item)
+
+            if key in existing_positions:
+
+                # A korábban megtalált cikket frissítjük,
+                # ha az új találat több információt tartalmaz.
+                position = existing_positions[key]
+
+                items[position] = _merge_source_items(
+                    items[position],
+                    item,
+                )
+
+            else:
+
+                existing_positions[key] = len(items)
+
+                new_items.append(item)
 
         # --------------------------------------------------
-        # 6. Eseményszintű inkrementális csoportosítás
+        # 7. Eseményszintű inkrementális csoportosítás
         # --------------------------------------------------
 
         event_group_count = None
@@ -1155,7 +1219,7 @@ async def collect_news(state: GraphState):
             )
 
         # --------------------------------------------------
-        # 7. Egyedi események számának ellenőrzése
+        # 8. Egyedi események számának ellenőrzése
         # --------------------------------------------------
 
         print(
@@ -1184,7 +1248,7 @@ async def collect_news(state: GraphState):
 
 
     # --------------------------------------------------
-    # 8. Hírek végleges elemzése
+    # 9. Hírek végleges elemzése
     # --------------------------------------------------
 
     if items:
