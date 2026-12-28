@@ -1,15 +1,30 @@
-
 import hashlib
 from datetime import date, datetime, timezone
+from app.config import settings
 
 from app.schemas import InstrumentProfile, SourceItem
+
+from app.provider_adapters.provider_sdk.finnhub_sdk import (
+    FinnhubConfig,
+    FinnhubSDK,
+)
 
 
 class FinnhubNewsProvider:
     """Instrumentumhoz kötött Finnhub híradapter."""
 
-    def __init__(self, sdk):
-        self.sdk = sdk
+    def __init__(self, sdk=None):
+            if sdk is not None:
+                self.sdk = sdk
+            else:
+                if not settings.finnhub_api_key:
+                    raise ValueError("FINNHUB_API_KEY is not configured")
+    
+                self.sdk = FinnhubSDK(
+                    config=FinnhubConfig(
+                        api_key=settings.finnhub_api_key
+                    )
+                )
 
     @staticmethod
     def _parse_datetime(timestamp) -> datetime | None:

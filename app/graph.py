@@ -47,21 +47,19 @@ from pydantic import BaseModel, Field
 
 
 
-finnhub = FinnhubFinanceProvider()
-yahoo = YahooFinanceProvider()
+finnhub_finance = FinnhubFinanceProvider()
+yahoo_finance = YahooFinanceProvider()
 
-finance = PriorityFinanceProvider([yahoo, finnhub])
+finance = PriorityFinanceProvider([yahoo_finance, finnhub_finance])
+
+
 search = TavilySearchProvider()
 #extract = TavilyExtractProvider()
 
-news_provider = CombinedNewsProvider(
-    yahoo=YahooNewsProvider(
-        max_results=100,
-    ),
-    finnhub=FinnhubNewsProvider(
-        sdk=finnhub.sdk,
-    ),
-)
+finnhub_news = FinnhubNewsProvider()
+yahoo_news = YahooNewsProvider(max_results=100)
+
+news_provider = CombinedNewsProvider([yahoo_news, finnhub_news])
 
 
 social = DemoSocialProvider()

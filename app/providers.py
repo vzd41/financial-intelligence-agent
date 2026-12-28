@@ -6,7 +6,6 @@ from typing import Protocol
 from app.provider_adapters.finance_adapters.finnhub_finance_provider import FinnhubFinanceProvider
 from app.provider_adapters.finance_adapters.yahoo_finance_provider import YahooFinanceProvider
 
-from typing import Protocol
 from app.schemas import (
     SecurityInput,
     InstrumentProfile,
@@ -27,8 +26,21 @@ class FinanceProvider(Protocol):
     async def resolve(self, request: SecurityInput) -> InstrumentProfile: ...
     async def market_data(self, instrument: InstrumentProfile) -> MarketData: ...
 
+
+class NewsProvider(Protocol):
+    async def get_news(
+        self,
+        instrument: InstrumentProfile,
+        *,
+        start_date: date,
+        end_date: date,
+    ) -> list[SourceItem]: ...
+
+
 class SocialProvider(Protocol):
     async def search_social(self, query: str, *, start_date: str | None = None) -> list[SourceItem]: ...
+
+
 
 class DemoFinanceProvider:
     async def resolve(self, request: SecurityInput) -> InstrumentProfile:
@@ -440,14 +452,7 @@ class PriorityFinanceProvider:
 
 
 
-class NewsProvider(Protocol):
-    async def get_news(
-        self,
-        instrument: InstrumentProfile,
-        *,
-        start_date: date,
-        end_date: date,
-    ) -> list[SourceItem]: ...
+
 
 
 @dataclass
@@ -458,7 +463,7 @@ class NewsFetchResult:
 
 class CombinedNewsProvider:
     """Yahoo és Finnhub hírek egyesítése."""
-
+    """
     def __init__(
         self,
         yahoo: NewsProvider,
@@ -466,6 +471,14 @@ class CombinedNewsProvider:
     ):
         self.yahoo = yahoo
         self.finnhub = finnhub
+    """
+    def __init__(self, providers: list[NewsProvider]):
+        if not providers:
+            raise ValueError(
+                "Legalább egy NewsProvider megadása kötelező."
+            )
+
+        self.providers = list(providers)
 
     async def get_news(
         self,
@@ -475,10 +488,12 @@ class CombinedNewsProvider:
         end_date: date,
     ) -> NewsFetchResult:
 
+        """
         providers = [
             ("Yahoo", self.yahoo),
             ("Finnhub", self.finnhub),
         ]
+        """
 
         results = await asyncio.gather(
             *[
@@ -487,7 +502,7 @@ class CombinedNewsProvider:
                     start_date=start_date,
                     end_date=end_date,
                 )
-                for _, provider in providers
+                for _, provider in self.providers
             ],
             return_exceptions=True,
         )
@@ -495,7 +510,7 @@ class CombinedNewsProvider:
         items = []
         errors = []
 
-        for (name, _), result in zip(providers, results):
+        for (name, _), result in zip(self.providers, results):
 
             if isinstance(result, Exception):
                 errors.append(
