@@ -463,15 +463,7 @@ class NewsFetchResult:
 
 class CombinedNewsProvider:
     """Yahoo és Finnhub hírek egyesítése."""
-    """
-    def __init__(
-        self,
-        yahoo: NewsProvider,
-        finnhub: NewsProvider,
-    ):
-        self.yahoo = yahoo
-        self.finnhub = finnhub
-    """
+
     def __init__(self, providers: list[NewsProvider]):
         if not providers:
             raise ValueError(
@@ -488,12 +480,6 @@ class CombinedNewsProvider:
         end_date: date,
     ) -> NewsFetchResult:
 
-        """
-        providers = [
-            ("Yahoo", self.yahoo),
-            ("Finnhub", self.finnhub),
-        ]
-        """
 
         results = await asyncio.gather(
             *[

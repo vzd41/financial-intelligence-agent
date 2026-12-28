@@ -1,6 +1,9 @@
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from typing import TypedDict, Literal
+from collections import Counter
+import unicodedata
+
 import asyncio
 from langgraph.graph import StateGraph, END
 
@@ -307,6 +310,61 @@ def _source_dedup_key(item: SourceItem) -> str:
     )
 
 
+CROSS_PROVIDER_DEDUP_TIME_TOLERANCE = timedelta(minutes=5)
+
+
+def _normalize_news_title(title: str) -> str:
+    """
+    Kis- és nagybetűtől, valamint írásjelektől
+    független cím-összehasonlítást tesz lehetővé.
+    """
+    normalized = unicodedata.normalize(
+        "NFKC",
+        title,
+    ).casefold()
+
+    normalized = "".join(
+        char if char.isalnum() else " "
+        for char in normalized
+    )
+
+    return " ".join(normalized.split())
+
+
+def _cross_provider_dedup_fields(
+    item: SourceItem,
+) -> tuple[str, str, datetime] | None:
+    """
+    Keresztprovider-deduplikációhoz szükséges adatok.
+
+    Csak Yahoo és Finnhub cikkekre alkalmazható.
+    """
+    provider = (
+        item.metadata.get("provider") or ""
+    ).casefold()
+
+    if provider not in {"yahoo", "finnhub"}:
+        return None
+
+    title = _normalize_news_title(item.title)
+
+    if not title or item.published_at is None:
+        return None
+
+    published_at = item.published_at
+
+    if published_at.tzinfo is None:
+        published_at = published_at.replace(
+            tzinfo=timezone.utc
+        )
+    else:
+        published_at = published_at.astimezone(
+            timezone.utc
+        )
+
+    return provider, title, published_at
+
+
 def _merge_source_items(
     existing: SourceItem,
     incoming: SourceItem,
@@ -352,6 +410,30 @@ def _merge_source_items(
         else incoming.tone
     )
 
+    metadata = {
+        **incoming.metadata,
+        **existing.metadata,
+    }
+
+    providers = set()
+
+    for source_metadata in (
+        existing.metadata,
+        incoming.metadata,
+    ):
+        provider = source_metadata.get("provider")
+
+        if provider:
+            providers.add(provider)
+
+        providers.update(
+            source_metadata.get("providers", [])
+        )
+
+    if providers:
+        metadata["providers"] = sorted(providers)
+
+
     return existing.model_copy(update={
         "title": prefer_existing(existing.title, incoming.title),
         "url": prefer_existing(existing.url, incoming.url),
@@ -389,14 +471,11 @@ def _merge_source_items(
             existing.duplicate_group_id,
             incoming.duplicate_group_id,
         ),
-        "metadata": {
-            **incoming.metadata,
-            **existing.metadata,
-        },
+        "metadata": metadata,
     })
 
 
-def _deduplicate_source_items(
+def _deduplicate_source_items_old(
     items: list[SourceItem],
 ) -> list[SourceItem]:
     """Azonos cikkek összevonása, az összes elérhető tartalom megőrzésével."""
@@ -414,6 +493,347 @@ def _deduplicate_source_items(
             deduplicated[key] = item
 
     return list(deduplicated.values())
+
+
+def _deduplicate_source_items(
+    items: list[SourceItem],
+) -> list[SourceItem]:
+    """
+    Az azonos hírcikkek felismerése és összevonása.
+
+    A deduplikáció két egymást követő módszert használ:
+
+    1. Elsődleges deduplikáció:
+       Azonos URL vagy azonos cím + kiadó alapján
+       felismeri az ismétlődő cikkeket.
+
+    2. Keresztprovider-deduplikáció:
+       Ha a Yahoo és a Finnhub ugyanazt a cikket
+       eltérő URL-en adja vissza, akkor a normalizált
+       cím és a publikálási idő alapján is összevetjük őket.
+
+    Keresztprovider-egyezés feltételei:
+       - az egyik cikk Yahoo, a másik Finnhub forrásból származik;
+       - a normalizált címük pontosan megegyezik;
+       - publikálási idejük közötti eltérés legfeljebb 5 perc.
+
+    Az összevonás során a _merge_source_items()
+    gondoskodik az elérhető információk megőrzéséről.
+    """
+
+    # Ebben a listában tároljuk a már feldolgozott,
+    # egyedi cikkeket.
+    #
+    # Ha egy új cikkről kiderül, hogy egy már meglévő
+    # cikk másik forrásból származó példánya, akkor
+    # nem új elemet hozunk létre, hanem a meglévőt frissítjük.
+    deduplicated: list[SourceItem] = []
+
+    # Az elsődleges deduplikációhoz tartozó index.
+    #
+    # A kulcsot a _source_dedup_key() állítja elő:
+    # - URL esetén normalizált URL-t használ;
+    # - URL hiányában normalizált cím + kiadó kombinációt.
+    #
+    # Az érték annak a cikknek az indexe, amelyet
+    # a deduplicated listában már eltároltunk.
+    source_key_positions: dict[str, int] = {}
+
+    # A keresztprovider-deduplikációhoz tartozó index.
+    #
+    # A normalizált címhez eltároljuk az összes olyan
+    # cikk indexét, amelynél rendelkezésre áll:
+    # - Yahoo vagy Finnhub provider-azonosító;
+    # - érvényes publikálási dátum;
+    # - normalizálható cím.
+    #
+    # Egy címhez több cikk is tartozhat, ezért set-et
+    # használunk egyetlen index helyett.
+    title_positions: dict[str, set[int]] = {}
+
+    def register_cross_provider_candidate(index: int):
+        """
+        Egy már eltárolt cikket felvesz a keresztprovider-
+        deduplikációhoz használt címindexbe.
+
+        Erre akkor is szükség lehet, ha egy korábbi
+        URL-alapú összevonás során a cikk új információt,
+        például publikálási dátumot kapott.
+        """
+
+        # Lekérjük a cikk providerét, normalizált címét
+        # és publikálási dátumát.
+        fields = _cross_provider_dedup_fields(
+            deduplicated[index]
+        )
+
+        # Ha a cikk nem Yahoo/Finnhub forrásból származik,
+        # vagy hiányzik a címe vagy publikálási dátuma,
+        # akkor nem használható keresztprovider-egyezéshez.
+        if fields is None:
+            return
+
+        _, title, _ = fields
+
+        # A címhez hozzárendeljük a cikk listabeli indexét.
+        #
+        # A set megakadályozza, hogy ugyanaz az index
+        # többször szerepeljen a címhez tartozó listában.
+        title_positions.setdefault(
+            title,
+            set(),
+        ).add(index)
+
+    # Minden beérkező cikket egyenként feldolgozunk.
+    for item in items:
+
+        # --------------------------------------------------
+        # 1. Elsődleges, URL-alapú deduplikáció
+        # --------------------------------------------------
+
+        # Meghatározzuk a cikk elsődleges azonossági kulcsát.
+        # Ez elsősorban az URL normalizált változata.
+        # URL hiányában a cím + kiadó kombinációját használja.
+        url_key = _source_dedup_key(item)
+
+        # Ellenőrizzük, hogy találkoztunk-e már ugyanezzel
+        # az elsődleges azonosítóval.
+        if url_key in source_key_positions:
+
+            # Megkeressük a már eltárolt cikk helyét.
+            position = source_key_positions[url_key]
+
+            # Ahelyett, hogy megtartanánk mindkét példányt,
+            # összeolvasztjuk az adataikat.
+            #
+            # Így megmaradhat például:
+            # - a hosszabb összefoglaló;
+            # - a teljesebb cikktext;
+            # - a hiányzó publikálási dátum;
+            # - a már rendelkezésre álló metadata.
+            deduplicated[position] = _merge_source_items(
+                deduplicated[position],
+                item,
+            )
+
+            # Az összeolvasztás után újra regisztráljuk a cikket.
+            #
+            # Például előfordulhat, hogy az első példánynál
+            # nem volt publikálási dátum, a most érkezőnél
+            # viszont már rendelkezésre áll.
+            #
+            # Így a cikk a következő lépésekben már
+            # keresztprovider-egyezésre is alkalmas lehet.
+            register_cross_provider_candidate(position)
+
+            # A cikket már kezeltük, ezért nem kell
+            # tovább vizsgálni.
+            continue
+
+        # --------------------------------------------------
+        # 2. Keresztprovider-deduplikáció előkészítése
+        # --------------------------------------------------
+
+        # Lekérjük az új cikk providerét, normalizált címét
+        # és publikálási idejét.
+        incoming_fields = _cross_provider_dedup_fields(item)
+
+        # Ebben tároljuk annak a már meglévő cikknek
+        # az indexét, amellyel az új cikk egyezést mutat.
+        #
+        # Alapértelmezésben nincs egyezés.
+        duplicate_position = None
+
+        # Ha az új cikk nem Yahoo/Finnhub forrásból származik,
+        # vagy nincs publikálási dátuma, akkor a keresztprovider-
+        # deduplikációt nem tudjuk elvégezni.
+        #
+        # Ilyenkor a cikk az elsődleges kulcs alapján
+        # még önálló cikként bekerülhet a listába.
+        if incoming_fields is not None:
+
+            incoming_provider, incoming_title, incoming_date = (
+                incoming_fields
+            )
+
+            # Csak azokat a korábban eltárolt cikkeket vizsgáljuk,
+            # amelyek normalizált címe megegyezik az új cikkével.
+            #
+            # Nem kell az összes eddigi cikket végigjárnunk.
+            #
+            # A rendezés determinisztikus sorrendet biztosít:
+            # több lehetséges egyezés esetén mindig ugyanazt
+            # az első megfelelő cikket választjuk ki.
+            for position in sorted(
+                title_positions.get(incoming_title, set())
+            ):
+
+                # Lekérjük a korábbi cikk összehasonlításhoz
+                # szükséges adatait.
+                existing = deduplicated[position]
+
+                existing_fields = _cross_provider_dedup_fields(
+                    existing
+                )
+
+                # Ha a korábbi cikk időpontja vagy providere
+                # időközben nem áll rendelkezésre,
+                # nem használható összehasonlításra.
+                if existing_fields is None:
+                    continue
+
+                existing_provider, _, existing_date = (
+                    existing_fields
+                )
+
+                # Csak különböző providerből származó
+                # cikkeket akarunk itt összevonni.
+                #
+                # Két Yahoo-cikket vagy két Finnhub-cikket
+                # nem vonunk össze pusztán azonos cím alapján.
+                if existing_provider == incoming_provider:
+                    continue
+
+                # Kifejezetten a Yahoo–Finnhub párost keressük.
+                #
+                # Ez megakadályozza, hogy a jövőben más,
+                # hasonló metadata-struktúrájú provider
+                # véletlenül bekerüljön ebbe a szabályba.
+                if {
+                    existing_provider,
+                    incoming_provider,
+                } != {"yahoo", "finnhub"}:
+                    continue
+
+                # A cím már megegyezik.
+                # Most a publikálási időpontokat hasonlítjuk össze.
+                #
+                # Az 5 perces tolerancia kezeli az esetleges
+                # kisebb időbélyeg-eltéréseket, miközben
+                # csökkenti annak kockázatát, hogy egy
+                # azonos című, de más időpontban megjelent
+                # cikket tévesen összevonjunk.
+                if (
+                    abs(incoming_date - existing_date)
+                    <= CROSS_PROVIDER_DEDUP_TIME_TOLERANCE
+                ):
+
+                    # Megtaláltuk az egyező cikket.
+                    # Eltároljuk a már létező cikk indexét.
+                    duplicate_position = position
+
+                    # Nem keresünk tovább:
+                    # az első megfelelő egyezés elegendő.
+                    break
+
+        # --------------------------------------------------
+        # 3. Egyező Yahoo–Finnhub cikk összevonása
+        # --------------------------------------------------
+
+        if duplicate_position is not None:
+
+            # A két különböző URL-en érkező cikket
+            # egyetlen SourceItem objektummá olvasztjuk.
+            deduplicated[duplicate_position] = (
+                _merge_source_items(
+                    deduplicated[duplicate_position],
+                    item,
+                )
+            )
+
+            # Az új cikk elsődleges kulcsát is hozzárendeljük
+            # a már meglévő cikk indexéhez.
+            #
+            # Így ha ugyanez a Finnhub- vagy Yahoo-URL
+            # később ismét megérkezik, az elsődleges
+            # deduplikáció már közvetlenül felismeri.
+            source_key_positions[url_key] = duplicate_position
+
+            # Az összevont cikket frissítjük a címindexben is.
+            #
+            # Ez különösen akkor fontos, ha később ugyanahhoz
+            # a cikkhez további provider-példány érkezik.
+            register_cross_provider_candidate(
+                duplicate_position
+            )
+
+            # Az új cikk már beolvadt a meglévőbe.
+            # Nem szabad új elemként hozzáadni.
+            continue
+
+        # --------------------------------------------------
+        # 4. Nem találtunk egyezést: új egyedi cikk
+        # --------------------------------------------------
+
+        # Ha egyik deduplikációs módszer sem talált egyezést,
+        # a cikket új elemként hozzáadjuk az eredménylistához.
+        position = len(deduplicated)
+
+        deduplicated.append(item)
+
+        # Elmentjük az elsődleges kulcsát és a listabeli helyét.
+        # A később érkező azonos URL-es példányokat így
+        # közvetlenül meg tudjuk találni.
+        source_key_positions[url_key] = position
+
+        # Ha a cikk alkalmas keresztprovider-összehasonlításra,
+        # a normalizált címe alapján is indexeljük.
+        register_cross_provider_candidate(position)
+
+    # A végén minden cikkből csak az összevont,
+    # egyedi példányokat tartalmazó lista marad.
+    return deduplicated
+
+
+def _filter_news_by_published_date(
+    items: list[SourceItem],
+    *,
+    start_date: date,
+    end_date: date,
+) -> tuple[list[SourceItem], int, int]:
+    """
+    Kiszűri az ismeretlen dátumú és a dátumablakon
+    kívül publikált cikkeket.
+
+    Visszatérés:
+        - megtartott cikkek
+        - dátum nélküli cikkek száma
+        - dátumablakon kívüli cikkek száma
+    """
+    filtered_items = []
+    missing_date_count = 0
+    outside_date_range_count = 0
+
+    for item in items:
+        if item.published_at is None:
+            missing_date_count += 1
+            continue
+
+        published_at = item.published_at
+
+        # A timezone nélküli dátumot UTC-ként kezeljük.
+        if published_at.tzinfo is None:
+            published_at = published_at.replace(
+                tzinfo=timezone.utc
+            )
+        else:
+            published_at = published_at.astimezone(
+                timezone.utc
+            )
+
+        published_date = published_at.date()
+
+        if not start_date <= published_date <= end_date:
+            outside_date_range_count += 1
+            continue
+
+        filtered_items.append(item)
+
+    return (
+        filtered_items,
+        missing_date_count,
+        outside_date_range_count,
+    )
 
 
 def _compact_article(
@@ -879,9 +1299,15 @@ async def collect_news(state: GraphState):
 
         errors.extend(news_result.errors)
 
-        print(
-            f"\nYahoo + Finnhub news: {len(found_items)}"
+        provider_counts = Counter(
+            item.metadata.get("provider", "unknown")
+            for item in found_items
         )
+
+        print("\nNEWS PROVIDER COUNTS:")
+        print(f"Yahoo: {provider_counts.get('yahoo', 0)}")
+        print(f"Finnhub: {provider_counts.get('finnhub', 0)}")
+        print(f"Total: {len(found_items)}")
 
 
         # --------------------------------------------------
@@ -933,7 +1359,36 @@ async def collect_news(state: GraphState):
 
 
         # --------------------------------------------------
-        # 4. Domain, URL és tartalom alapú szűrés
+        # 4. Publikálási dátum szerinti szűrés
+        # --------------------------------------------------
+
+        before_date_filter = len(found_items)
+
+        (
+            found_items,
+            missing_date_count,
+            outside_date_range_count,
+        ) = _filter_news_by_published_date(
+            found_items,
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+        print(
+            f"\nDate filtering: "
+            f"{len(found_items)} kept from {before_date_filter}"
+        )
+
+        print(
+            f"Missing publication date: {missing_date_count}"
+        )
+
+        print(
+            f"Outside date range: {outside_date_range_count}"
+        )
+
+        # --------------------------------------------------
+        # 5. Domain, URL és tartalom alapú szűrés
         # --------------------------------------------------
 
         filtered_items = []
@@ -986,7 +1441,7 @@ async def collect_news(state: GraphState):
         )
 
         # --------------------------------------------------
-        # 5. LLM-alapú relevanciaértékelés
+        # 6. LLM-alapú relevanciaértékelés
         # --------------------------------------------------
 
         relevant_items = []
@@ -1155,7 +1610,7 @@ async def collect_news(state: GraphState):
                 )
 
         # --------------------------------------------------
-        # 6. Korábbi cikkek frissítése és új cikkek elkülönítése
+        # 7. Korábbi cikkek frissítése és új cikkek elkülönítése
         # --------------------------------------------------
 
         existing_positions = {
@@ -1187,7 +1642,7 @@ async def collect_news(state: GraphState):
                 new_items.append(item)
 
         # --------------------------------------------------
-        # 7. Eseményszintű inkrementális csoportosítás
+        # 8. Eseményszintű inkrementális csoportosítás
         # --------------------------------------------------
 
         event_group_count = None
@@ -1217,7 +1672,7 @@ async def collect_news(state: GraphState):
             )
 
         # --------------------------------------------------
-        # 8. Egyedi események számának ellenőrzése
+        # 9. Egyedi események számának ellenőrzése
         # --------------------------------------------------
 
         print(
@@ -1246,7 +1701,7 @@ async def collect_news(state: GraphState):
 
 
     # --------------------------------------------------
-    # 9. Hírek végleges elemzése
+    # 10. Hírek végleges elemzése
     # --------------------------------------------------
 
     if items:
