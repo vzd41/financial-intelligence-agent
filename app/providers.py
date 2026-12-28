@@ -502,7 +502,7 @@ class CombinedNewsProvider:
                     start_date=start_date,
                     end_date=end_date,
                 )
-                for _, provider in self.providers
+                for provider in self.providers
             ],
             return_exceptions=True,
         )
@@ -510,7 +510,9 @@ class CombinedNewsProvider:
         items = []
         errors = []
 
-        for (name, _), result in zip(self.providers, results):
+        for provider, result in zip(self.providers, results):
+            
+            name = provider.__class__.__name__
 
             if isinstance(result, Exception):
                 errors.append(
